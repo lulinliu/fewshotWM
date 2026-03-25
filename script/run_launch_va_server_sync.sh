@@ -10,6 +10,7 @@ PORT=${PORT:-"1106"}
 LOG_RANK=${LOG_RANK:-"0"}
 TORCHFT_LIGHTHOUSE=${TORCHFT_LIGHTHOUSE:-"http://localhost:29510"}
 CONFIG_NAME=${CONFIG_NAME:-"robotwin"}
+PRETRAINED_ROOT=${PRETRAINED_ROOT:-""}
 
 overrides=""
 if [ $# -ne 0 ]; then
@@ -22,6 +23,11 @@ master_port=${MASTER_PORT}
 log_rank=${LOG_RANK}
 torchft_lighthouse=${TORCHFT_LIGHTHOUSE}
 config_name=${CONFIG_NAME}
+pretrained_root=${PRETRAINED_ROOT}
+
+if [ -n "${pretrained_root}" ]; then
+    overrides="--pretrained-root ${pretrained_root} ${overrides}"
+fi
 
 ## cmd setting
 export TOKENIZERS_PARALLELISM=false

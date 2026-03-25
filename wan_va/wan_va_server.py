@@ -4,6 +4,7 @@ import os
 import sys
 import time
 from functools import partial
+from pathlib import Path
 from PIL import Image
 from diffusers.video_processor import VideoProcessor
 from diffusers.utils import export_to_video
@@ -36,6 +37,37 @@ from utils import (
     run_async_server_mode,
     save_async,
 )
+
+
+def _save_video_artifacts(video_frames, save_root, fps=10):
+    os.makedirs(save_root, exist_ok=True)
+    mp4_path = os.path.join(save_root, "demo.mp4")
+    try:
+        export_to_video(video_frames, mp4_path, fps=fps)
+        logger.info(f"Saved demo video to {mp4_path}")
+        return
+    except Exception as exc:
+        logger.warning(
+            f"Failed to export mp4 to {mp4_path}: {exc}. "
+            "Falling back to GIF and PNG frames."
+        )
+
+    pil_frames = [Image.fromarray(np.asarray(frame).astype(np.uint8)) for frame in video_frames]
+    gif_path = os.path.join(save_root, "demo.gif")
+    pil_frames[0].save(
+        gif_path,
+        save_all=True,
+        append_images=pil_frames[1:],
+        duration=max(1, int(1000 / fps)),
+        loop=0,
+    )
+    logger.info(f"Saved demo GIF to {gif_path}")
+
+    frames_dir = os.path.join(save_root, "demo_frames")
+    os.makedirs(frames_dir, exist_ok=True)
+    for frame_idx, frame in enumerate(pil_frames):
+        frame.save(os.path.join(frames_dir, f"{frame_idx:04d}.png"))
+    logger.info(f"Saved demo frames to {frames_dir}")
 
 
 class VA_Server:
@@ -671,7 +703,59 @@ class VA_Server:
             self.vae = self.vae.to(self.device).to(self.dtype)
         
         decoded_video = self.decode_one_video(pred_latent, 'np')[0]
-        export_to_video(decoded_video, os.path.join(self.save_root, "demo.mp4"), fps=10)
+        _save_video_artifacts(decoded_video, self.save_root, fps=10)
+
+
+def _is_placeholder_pretrained_root(path_value):
+    return path_value in {None, "", "/path/to/pretrained/model"}
+
+
+def _validate_pretrained_root(pretrained_root):
+    required_paths = [
+        "vae/config.json",
+        "tokenizer/tokenizer.json",
+        "text_encoder/config.json",
+        "transformer/config.json",
+    ]
+    missing = [
+        rel_path for rel_path in required_paths
+        if not os.path.exists(os.path.join(pretrained_root, rel_path))
+    ]
+    return missing
+
+
+def _resolve_pretrained_root(args, config):
+    cli_root = args.pretrained_root
+    env_root = os.getenv("WAN22_PRETRAINED_MODEL_NAME_OR_PATH")
+    config_root = getattr(config, "wan22_pretrained_model_name_or_path", None)
+    repo_ckpt_root = str(Path(__file__).resolve().parent.parent / "ckpt")
+
+    candidate_roots = []
+    if cli_root:
+        candidate_roots.append(("cli", cli_root))
+    if env_root:
+        candidate_roots.append(("env", env_root))
+    if not _is_placeholder_pretrained_root(config_root):
+        candidate_roots.append(("config", config_root))
+    candidate_roots.append(("repo_default", repo_ckpt_root))
+
+    checked = []
+    for source, root in candidate_roots:
+        root = os.path.abspath(root)
+        missing = _validate_pretrained_root(root)
+        checked.append((source, root, missing))
+        if not missing:
+            return root
+
+    details = "; ".join(
+        f"{source}={root} missing[{', '.join(missing)}]"
+        for source, root, missing in checked
+    )
+    raise FileNotFoundError(
+        "Unable to resolve a valid pretrained model root. "
+        "Provide --pretrained-root or set WAN22_PRETRAINED_MODEL_NAME_OR_PATH. "
+        f"Checked: {details}"
+    )
 
 def run(args):    
     
@@ -679,6 +763,7 @@ def run(args):
     port = config.port if args.port is None else args.port
     if args.save_root is not None:
         config.save_root = args.save_root
+    config.wan22_pretrained_model_name_or_path = _resolve_pretrained_root(args, config)
     rank = int(os.getenv("RANK", 0))
     local_rank = int(os.environ.get('LOCAL_RANK', 0))
     world_size = int(os.environ.get("WORLD_SIZE", 1))
@@ -719,6 +804,12 @@ def main():
         type=str,
         default=None,
         help='save root'
+    )
+    parser.add_argument(
+        "--pretrained-root",
+        type=str,
+        default=None,
+        help="Path to the pretrained model root that contains vae/tokenizer/text_encoder/transformer.",
     )
     args = parser.parse_args()
     run(args)
