@@ -1,0 +1,34 @@
+# Python caches
+__pycache__/
+*.py[cod]
+.ipynb_checkpoints/
+
+# Local checkpoints and model caches
+ckpt/
+dino_cache/
+propose/sam_cache/
+
+# Generated outputs
+compare/results/
+propose/outputs/
+train_out/
+results/
+visualization/
+
+# Local calibration and dataset-derived metadata
+CalibrationExample.ipynb
+cam2base_extrinsics.json
+cam2cam_extrinsics.json
+camera_serials.json
+episode_id_to_path.json
+intrinsics.json
+
+# Local backups of generated metadata
+cam2base_extrinsics.json.*
+cam2cam_extrinsics.json.*
+camera_serials.json.*
+episode_id_to_path.json.*
+intrinsics.json.*
+
+# Editor / OS noise
+.DS_Store
