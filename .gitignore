@@ -7,6 +7,8 @@ __pycache__/
 ckpt/
 dino_cache/
 propose/sam_cache/
+qwen_cache/
+lingbotVA_base_ckpt/
 
 # Generated outputs
 compare/results/
@@ -14,6 +16,11 @@ propose/outputs/
 train_out/
 results/
 visualization/
+slurm-*.out
+*.tgz
+
+# Local datasets
+pick-n-place-sq-lerobot-v21/
 
 # Local calibration and dataset-derived metadata
 CalibrationExample.ipynb
@@ -32,3 +39,6 @@ intrinsics.json.*
 
 # Editor / OS noise
 .DS_Store
+
+# Local git worktrees
+.worktrees/
