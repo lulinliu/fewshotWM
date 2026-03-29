@@ -28,12 +28,23 @@ from transformers import (
 )
 from transformers.video_utils import load_video
 
+try:
+    from propose.droid_tacc_dataset import resolve_episode_from_compare_row
+    from propose.qwen_output_parsing import (
+        build_nonthinking_chat_template,
+        extract_json_like_payload,
+        has_unclosed_thinking_block,
+    )
+except ImportError:
+    from droid_tacc_dataset import resolve_episode_from_compare_row
+    from qwen_output_parsing import build_nonthinking_chat_template, extract_json_like_payload, has_unclosed_thinking_block
+
 
 REPO_ROOT = Path(__file__).resolve().parents[1]
 PROPOSE_DIR = Path(__file__).resolve().parent
 
 
-TARGET_PROPOSAL_PROMPT_TEMPLATE = """You are given synchronized frames from two exterior camera views of the same robot manipulation episode.
+TARGET_PROPOSAL_PROMPT_TEMPLATE = """You are given synchronized frames from the following camera views of the same robot manipulation episode: {view_summary}.
 
 Task instruction:
 {instruction}
@@ -47,7 +58,7 @@ Definitions:
 - sam_target: a short phrase that is most likely to produce a stable SAM3 mask for the manipulated target region
 
 Rules:
-- Use both the instruction and the videos.
+- Use the instruction and all provided views together.
 - manipulated_target should be semantically correct even if it is a part, deformable region, or operated component.
 - sam_target may be broader than manipulated_target if that improves segmentation.
 - Do not output unrelated but visually salient objects.
@@ -58,6 +69,23 @@ Rules:
 
 Return valid JSON only:
 {{"manipulated_target":"...","sam_target":"...","target_type":"...","reason":"..."}}
+"""
+
+TARGET_PROPOSAL_SYSTEM_PROMPT = (
+    "You are a strict robot-vision annotation assistant. "
+    "Do not output chain-of-thought, reasoning, analysis, or <think> tags. "
+    "Return only the final JSON answer requested by the user prompt."
+)
+
+TARGET_PROPOSAL_ANSWER_ONLY_PROMPT_SUFFIX = """
+
+Return a single JSON object only.
+Schema:
+{"manipulated_target":"...","sam_target":"...","target_type":"object|part|deformable|container|surface","reason":"..."}
+- Do not output analysis.
+- Do not output <think> tags.
+- Do not output markdown fences.
+- Keep reason under 12 words.
 """
 
 
@@ -74,10 +102,11 @@ PART_SUFFIXES = {"handle", "corner", "edge", "tip", "surface"}
 
 def parse_args() -> argparse.Namespace:
     p = argparse.ArgumentParser(description="Use compare better_view as target view, propose multi-candidate targets, then run SAM3 with arm removal and DINO-to-SAM3 fallback selection.")
-    p.add_argument("--qwen-model-path", default=os.environ.get("QWEN3_VL_MODEL_PATH", "/DATA2/lulin2/hf_cache/Qwen3-VL-8B-Instruct"))
-    p.add_argument("--sam3-model-path", default=str(PROPOSE_DIR / "sam_cache"))
+    p.add_argument("--qwen-model-path", default=os.environ.get("QWEN3_VL_MODEL_PATH", str(REPO_ROOT / "qwen_cache")))
+    p.add_argument("--sam3-model-path", default=str(REPO_ROOT / "ckpt"))
     p.add_argument("--dino-model-path", default=str(REPO_ROOT / "dino_cache"))
     p.add_argument("--compare-results-csv", default=str(REPO_ROOT / "compare/results/chunk000_first20_target_object/results.csv"))
+    p.add_argument("--droid-tacc-root", default=str(REPO_ROOT.parent / "droid_tacc"))
     p.add_argument("--instruction-jsonl", default="/DATA/dayou/droid/meta/episode_instruction_exterior12.jsonl")
     p.add_argument("--exterior1-dir", default="/DATA/dayou/droid/videos/chunk-000/observation.images.exterior_1_left")
     p.add_argument("--exterior2-dir", default="/DATA/dayou/droid/videos/chunk-000/observation.images.exterior_2_left")
@@ -90,6 +119,8 @@ def parse_args() -> argparse.Namespace:
     p.add_argument("--seed", type=int, default=0)
     p.add_argument("--proposal-frames", type=int, default=4)
     p.add_argument("--proposal-thumb-width", type=int, default=192)
+    p.add_argument("--proposal-max-new-tokens", type=int, default=512)
+    p.add_argument("--proposal-retry-max-new-tokens", type=int, default=1024)
     p.add_argument("--max-track-frames", type=int, default=96)
     p.add_argument("--sam3-dtype", choices=["bfloat16", "float16", "float32"], default="bfloat16")
     p.add_argument("--arm-prompts", default=",".join(ARM_PROMPTS_DEFAULT), help="Comma-separated arm-related prompts to union together.")
@@ -156,6 +187,16 @@ def load_instruction_map(instruction_jsonl: Path) -> dict[str, str]:
                 if stem and stem not in instruction_map:
                     instruction_map[stem] = instruction
     return instruction_map
+
+
+def format_view_summary(view_titles: list[str]) -> str:
+    if not view_titles:
+        return "no views"
+    if len(view_titles) == 1:
+        return view_titles[0]
+    if len(view_titles) == 2:
+        return f"{view_titles[0]} and {view_titles[1]}"
+    return ", ".join(view_titles[:-1]) + f", and {view_titles[-1]}"
 
 
 
@@ -593,51 +634,29 @@ def build_contact_sheet(frames: list[Image.Image], title: str, thumb_width: int)
 
 
 
-def build_target_object_prompt_image(frames1: list[Image.Image], frames2: list[Image.Image], episode_name: str, thumb_width: int) -> Image.Image:
+def build_target_object_prompt_image(view_frames: list[tuple[str, list[Image.Image]]], episode_name: str, thumb_width: int) -> Image.Image:
     font = ImageFont.load_default()
-    sheet1 = build_contact_sheet(frames1, "EXTERIOR 1", thumb_width)
-    sheet2 = build_contact_sheet(frames2, "EXTERIOR 2", thumb_width)
+    sheets = [build_contact_sheet(frames, title, thumb_width) for title, frames in view_frames if frames]
+    if not sheets:
+        raise ValueError("Expected at least one populated view for target proposal image")
     gap = 24
     header = 48
-    width = max(sheet1.width, sheet2.width) + gap * 2
-    height = header + sheet1.height + sheet2.height + gap * 3
+    width = max(sheet.width for sheet in sheets) + gap * 2
+    height = header + sum(sheet.height for sheet in sheets) + gap * (len(sheets) + 1)
     canvas = Image.new("RGB", (width, height), (255, 255, 255))
     draw = ImageDraw.Draw(canvas)
     draw.text((gap, 10), f"{episode_name}: identify the manipulated target", fill=(0, 0, 0), font=font)
-    draw.text((gap, 28), "Use instruction and both views together. Output JSON only.", fill=(60, 60, 60), font=font)
-    canvas.paste(sheet1, (gap, header))
-    canvas.paste(sheet2, (gap, header + sheet1.height + gap))
+    draw.text((gap, 28), "Use instruction and all views together. Output JSON only.", fill=(60, 60, 60), font=font)
+    y = header
+    for sheet in sheets:
+        canvas.paste(sheet, (gap, y))
+        y += sheet.height + gap
     return canvas
 
 
 
 def extract_json(raw_text: str) -> dict:
-    text = raw_text.strip()
-    try:
-        return json.loads(text)
-    except json.JSONDecodeError:
-        pass
-    fenced = re.search(r"```(?:json)?\s*(\{.*?\})\s*```", text, flags=re.DOTALL)
-    if fenced:
-        try:
-            return json.loads(fenced.group(1))
-        except json.JSONDecodeError:
-            pass
-    inline = re.search(r"(\{.*\})", text, flags=re.DOTALL)
-    if inline:
-        try:
-            return json.loads(inline.group(1))
-        except json.JSONDecodeError:
-            pass
-
-    partial = {}
-    for key in ["manipulated_target", "sam_target", "target_type", "reason", "target_object"]:
-        match = re.search(rf'"{key}"\s*:\s*"([^"\n\r]*)', text)
-        if match:
-            partial[key] = match.group(1).strip()
-    if partial:
-        return partial
-    raise ValueError(f"Could not parse JSON from: {raw_text}")
+    return extract_json_like_payload(raw_text)
 
 
 
@@ -692,6 +711,7 @@ def load_qwen(qwen_model_path: str, device_index: int | None):
         kwargs["device_map"] = "auto"
     model = Qwen3VLForConditionalGeneration.from_pretrained(qwen_model_path, **kwargs)
     processor = AutoProcessor.from_pretrained(qwen_model_path, local_files_only=True)
+    processor.nonthinking_chat_template = build_nonthinking_chat_template(processor.chat_template)
     return model, processor
 
 
@@ -735,17 +755,10 @@ def infer_target_type(manipulated_target: str, sam_target: str, instruction: str
 
 
 
-def propose_target_info(model, processor, prompt_image_path: Path, instruction: str) -> tuple[dict, str]:
-    prompt_text = TARGET_PROPOSAL_PROMPT_TEMPLATE.format(instruction=instruction if instruction else "(instruction unavailable)")
-    messages = [{
-        "role": "user",
-        "content": [
-            {"type": "image", "image": str(prompt_image_path)},
-            {"type": "text", "text": prompt_text},
-        ],
-    }]
+def generate_target_proposal_text(model, processor, messages: list[dict], max_new_tokens: int) -> str:
     inputs = processor.apply_chat_template(
         messages,
+        chat_template=processor.nonthinking_chat_template,
         tokenize=True,
         add_generation_prompt=True,
         return_dict=True,
@@ -753,11 +766,72 @@ def propose_target_info(model, processor, prompt_image_path: Path, instruction: 
     )
     model_device = next(model.parameters()).device
     inputs = move_inputs_to_device(inputs, model_device)
-    generated_ids = model.generate(**inputs, max_new_tokens=128, do_sample=False)
+    generated_ids = model.generate(**inputs, max_new_tokens=max_new_tokens, do_sample=False)
     prompt_length = inputs["input_ids"].shape[1]
     trimmed = generated_ids[:, prompt_length:]
-    output_text = processor.batch_decode(trimmed, skip_special_tokens=True, clean_up_tokenization_spaces=False)[0]
-    parsed = extract_json(output_text)
+    return processor.batch_decode(trimmed, skip_special_tokens=True, clean_up_tokenization_spaces=False)[0]
+
+
+def build_target_proposal_messages(
+    prompt_image_path: Path,
+    prompt_text: str,
+    answer_only: bool = False,
+) -> list[dict]:
+    user_prompt = prompt_text + (TARGET_PROPOSAL_ANSWER_ONLY_PROMPT_SUFFIX if answer_only else "")
+    return [
+        {
+            "role": "system",
+            "content": [
+                {"type": "text", "text": TARGET_PROPOSAL_SYSTEM_PROMPT},
+            ],
+        },
+        {
+            "role": "user",
+            "content": [
+                {"type": "image", "image": str(prompt_image_path)},
+                {"type": "text", "text": user_prompt},
+            ],
+        },
+    ]
+
+
+
+def propose_target_info(
+    model,
+    processor,
+    prompt_image_path: Path,
+    instruction: str,
+    view_summary: str,
+    proposal_max_new_tokens: int,
+    proposal_retry_max_new_tokens: int,
+) -> tuple[dict, str]:
+    prompt_text = TARGET_PROPOSAL_PROMPT_TEMPLATE.format(
+        instruction=instruction if instruction else "(instruction unavailable)",
+        view_summary=view_summary,
+    )
+    messages = build_target_proposal_messages(prompt_image_path, prompt_text, answer_only=False)
+    budgets = [proposal_max_new_tokens]
+    if proposal_retry_max_new_tokens > proposal_max_new_tokens:
+        budgets.append(proposal_retry_max_new_tokens)
+
+    last_error: ValueError | None = None
+    parsed = None
+    output_text = ""
+    for attempt_index, budget in enumerate(budgets):
+        output_text = generate_target_proposal_text(model, processor, messages, budget)
+        try:
+            parsed = extract_json(output_text)
+            break
+        except ValueError as exc:
+            last_error = exc
+            should_retry = has_unclosed_thinking_block(output_text) and attempt_index < len(budgets) - 1
+            if not should_retry:
+                break
+
+    if parsed is None:
+        answer_only_messages = build_target_proposal_messages(prompt_image_path, prompt_text, answer_only=True)
+        output_text = generate_target_proposal_text(model, processor, answer_only_messages, proposal_retry_max_new_tokens)
+        parsed = extract_json(output_text)
 
     manipulated_target = normalize_text(parsed.get("manipulated_target", parsed.get("target_object", "")))
     sam_target = normalize_text(parsed.get("sam_target", manipulated_target))
@@ -816,6 +890,23 @@ def save_mask_assets(frame_np: np.ndarray, mask: np.ndarray, mask_dir: Path, pre
     bool_mask_to_png(mask, mask_dir / f"frame_{frame_idx:04d}.png")
     Image.fromarray(overlay_mask(frame_np, mask, color=color)).save(preview_dir / f"frame_{frame_idx:04d}.png")
 
+
+def save_selected_masks(
+    mask_root: Path,
+    arm_masks: dict[int, np.ndarray],
+    object_masks: dict[int, np.ndarray],
+    total_frames: int,
+    frame_shape: tuple[int, int],
+) -> None:
+    for frame_idx in range(total_frames):
+        arm_mask = arm_masks.get(frame_idx)
+        if arm_mask is None:
+            arm_mask = np.zeros(frame_shape, dtype=bool)
+        object_mask = object_masks.get(frame_idx)
+        if object_mask is None:
+            object_mask = np.zeros(frame_shape, dtype=bool)
+        bool_mask_to_png(arm_mask, mask_root / "arm" / f"frame_{frame_idx:04d}.png")
+        bool_mask_to_png(object_mask, mask_root / "object" / f"frame_{frame_idx:04d}.png")
 
 
 def run_single_prompt(video_frames, model, processor, text_prompt: str, device: str, dtype, max_track_frames: int) -> tuple[dict, dict[int, np.ndarray]]:
@@ -1131,7 +1222,11 @@ def main() -> None:
     arm_prompts = [x.strip() for x in args.arm_prompts.split(",") if x.strip()]
     rows = select_rows(load_compare_rows(Path(args.compare_results_csv)), args.num_episodes, args.sample_mode, args.seed)
     indexed_rows = [(idx, row) for idx, row in enumerate(rows) if idx % world_size == rank]
-    instruction_map = load_instruction_map(Path(args.instruction_jsonl))
+    droid_tacc_root = Path(args.droid_tacc_root) if args.droid_tacc_root else None
+    instruction_map: dict[str, str] = {}
+    instruction_jsonl = Path(args.instruction_jsonl) if args.instruction_jsonl else None
+    if instruction_jsonl is not None and instruction_jsonl.exists():
+        instruction_map = load_instruction_map(instruction_jsonl)
     representative_intrinsics = load_representative_intrinsics(
         Path(args.representative_intrinsics_cache),
         Path(args.intrinsics_json) if args.intrinsics_json else None,
@@ -1162,18 +1257,47 @@ def main() -> None:
         if target_view not in {"exterior_1_left", "exterior_2_left"}:
             continue
 
-        path1 = dir1 / episode_name
-        path2 = dir2 / episode_name
-        target_video_path = path1 if target_view == "exterior_1_left" else path2
-        instruction = instruction_map.get(stem, "")
+        droid_episode = None
+        if droid_tacc_root is not None and droid_tacc_root.exists():
+            try:
+                droid_episode = resolve_episode_from_compare_row(row, droid_tacc_root)
+            except (FileNotFoundError, ValueError):
+                droid_episode = None
 
+        wrist_path = None
+        if droid_episode is not None:
+            stem = droid_episode.episode_id
+            path1 = droid_episode.exterior1_path
+            path2 = droid_episode.exterior2_path
+            wrist_path = droid_episode.wrist_path
+            instruction = droid_episode.instruction
+        else:
+            path1 = dir1 / episode_name
+            path2 = dir2 / episode_name
+            instruction = instruction_map.get(stem, "")
+
+        target_video_path = path1 if target_view == "exterior_1_left" else path2
         frames1 = sample_video_frames(path1, args.proposal_frames)
         frames2 = sample_video_frames(path2, args.proposal_frames)
-        prompt_image = build_target_object_prompt_image(frames1, frames2, episode_name, args.proposal_thumb_width)
+        proposal_views = [("EXTERIOR 1", frames1), ("EXTERIOR 2", frames2)]
+        if wrist_path is not None and wrist_path.exists():
+            try:
+                proposal_views.append(("WRIST", sample_video_frames(wrist_path, args.proposal_frames)))
+            except Exception as exc:
+                print(json.dumps({"episode": stem, "warning": f"Failed to load wrist view: {exc}"}), flush=True)
+        prompt_image = build_target_object_prompt_image(proposal_views, episode_name, args.proposal_thumb_width)
         prompt_image_path = out_dir / "target_object_proposals" / f"{stem}_proposal.jpg"
         prompt_image.save(prompt_image_path, quality=95)
 
-        proposal, raw_target_output = propose_target_info(qwen_model, qwen_processor, prompt_image_path, instruction)
+        proposal, raw_target_output = propose_target_info(
+            qwen_model,
+            qwen_processor,
+            prompt_image_path,
+            instruction,
+            format_view_summary([title for title, _ in proposal_views]),
+            args.proposal_max_new_tokens,
+            args.proposal_retry_max_new_tokens,
+        )
         candidate_prompts = build_candidate_prompts(proposal, instruction)
 
         video_frames, _ = load_video(str(target_video_path))
@@ -1297,24 +1421,31 @@ def main() -> None:
                 except Exception as exc:
                     dino_error = str(exc)
 
+        mask_root = out_dir / "masks" / stem / target_view
         preview_candidates = sorted(set(np.linspace(0, len(video_frames) - 1, num=min(4, len(video_frames)), dtype=int).tolist()))
         preview_root = out_dir / "mask_previews" / stem / target_view
-        mask_root = out_dir / "masks" / stem / target_view
         dino_selected_by_frame = {run["frame_idx"]: run.get("selected") for run in dino_runs if run.get("selected") is not None}
+        save_selected_masks(
+            mask_root=mask_root,
+            arm_masks=arm_masks,
+            object_masks=best_candidate["clean_masks"],
+            total_frames=len(video_frames),
+            frame_shape=(frame_h, frame_w),
+        )
 
-        for frame_idx in preview_candidates:
-            frame_np = np.asarray(video_frames[frame_idx]).astype(np.uint8)
-            arm_mask = arm_masks.get(frame_idx, np.zeros(frame_np.shape[:2], dtype=bool))
-            save_mask_assets(frame_np, arm_mask, mask_root / "arm", preview_root / "arm", frame_idx, color=(0, 255, 0))
-            if gripper_prior is not None and frame_idx < len(gripper_prior.get("projected_points", [])):
-                save_dino_preview(
-                    frame_np,
-                    preview_root / "dino_boxes" / f"frame_{frame_idx:04d}.png",
-                    gripper_point_xy=tuple(gripper_prior["projected_points"][frame_idx]),
-                    selected_box_xyxy=None if frame_idx not in dino_selected_by_frame else dino_selected_by_frame[frame_idx]["box_xyxy"],
-                    merged_box_xyxy=dino_merged_box,
-                )
-            if args.save_all_candidate_assets:
+        if args.save_all_candidate_assets:
+            for frame_idx in preview_candidates:
+                frame_np = np.asarray(video_frames[frame_idx]).astype(np.uint8)
+                arm_mask = arm_masks.get(frame_idx, np.zeros(frame_np.shape[:2], dtype=bool))
+                save_mask_assets(frame_np, arm_mask, mask_root / "arm_debug", preview_root / "arm", frame_idx, color=(0, 255, 0))
+                if gripper_prior is not None and frame_idx < len(gripper_prior.get("projected_points", [])):
+                    save_dino_preview(
+                        frame_np,
+                        preview_root / "dino_boxes" / f"frame_{frame_idx:04d}.png",
+                        gripper_point_xy=tuple(gripper_prior["projected_points"][frame_idx]),
+                        selected_box_xyxy=None if frame_idx not in dino_selected_by_frame else dino_selected_by_frame[frame_idx]["box_xyxy"],
+                        merged_box_xyxy=dino_merged_box,
+                    )
                 for run in candidate_runs:
                     raw_mask = run["raw_masks"].get(frame_idx, np.zeros(frame_np.shape[:2], dtype=bool))
                     clean_mask = run["clean_masks"].get(frame_idx, np.zeros(frame_np.shape[:2], dtype=bool))
@@ -1325,8 +1456,6 @@ def main() -> None:
                     clean_mask = run["clean_masks"].get(frame_idx, np.zeros(frame_np.shape[:2], dtype=bool))
                     save_mask_assets(frame_np, raw_mask, mask_root / "dino_candidates" / run["slug"] / "target_raw", preview_root / "dino_candidates" / run["slug"] / "target_raw", frame_idx, color=(255, 64, 64))
                     save_mask_assets(frame_np, clean_mask, mask_root / "dino_candidates" / run["slug"] / "target_clean", preview_root / "dino_candidates" / run["slug"] / "target_clean", frame_idx, color=(255, 200, 0))
-            final_clean_mask = best_candidate["clean_masks"].get(frame_idx, np.zeros(frame_np.shape[:2], dtype=bool))
-            save_mask_assets(frame_np, final_clean_mask, mask_root / "final", preview_root / "final", frame_idx, color=(255, 128, 0))
 
         result = {
             "row_index": row_index,

@@ -10,6 +10,8 @@ This folder contains a two-stage proposal pipeline for paired DROID exterior vid
 4. If full-frame SAM3 is weak, use local Grounding DINO detection plus gripper-aware scoring to choose a target box, then rerun SAM3 inside the DINO-guided crop.
 5. Remove robot-arm masks and keep the best detection-focused result.
 
+For the local `droid_tacc` layout, the propose-on-compare-view script can now resolve instruction plus `exterior_1_left`, `exterior_2_left`, and `wrist_left` directly from `annotation/{train,val}/*.json`. Wrist frames are only used during target proposal; segmentation still runs on the compare-selected exterior view.
+
 ## Files
 
 - `sync_sam3_cache.py`: populate `propose/sam_cache` from an existing local cache, or optionally download from the gated `facebook/sam3` repo.
@@ -34,12 +36,21 @@ This folder contains a two-stage proposal pipeline for paired DROID exterior vid
 ## Typical flow
 
 ```bash
-/home/zhiwenfan/.conda/envs/vsibench/bin/python \
-  /DATA2/lulin2/oneshotWM/lingbot-va/propose/sync_sam3_cache.py
+python \
+  /scratch/project/prj-02-phai-lab/lulin/fewshotWM/propose/make_compare_subset.py \
+  --input-csv /path/to/compare/results.csv \
+  --output-csv /scratch/project/prj-02-phai-lab/lulin/fewshotWM/compare/results/subset3000.csv \
+  --num-episodes 3000
 
-CUDA_VISIBLE_DEVICES=4 /home/zhiwenfan/.conda/envs/vsibench/bin/python \
-  /DATA2/lulin2/oneshotWM/lingbot-va/propose/vlm_sam3_target_object_pipeline.py \
-  --num-episodes 5 \
-  --sample-mode first \
-  --max-track-frames 96
+CUDA_VISIBLE_DEVICES=4 python \
+  /scratch/project/prj-02-phai-lab/lulin/fewshotWM/propose/vlm_sam3_target_object_on_compare_view.py \
+  --compare-results-csv /scratch/project/prj-02-phai-lab/lulin/fewshotWM/compare/results/subset3000.csv \
+  --droid-tacc-root /scratch/project/prj-02-phai-lab/lulin/droid_tacc \
+  --num-episodes 20 \
+  --max-track-frames 96 \
+  --output-dir /scratch/project/prj-02-phai-lab/lulin/fewshotWM/propose/outputs/compare_view_eval
 ```
+
+For multi-node jobs, `run_vlm_sam3_target_object_on_compare_view_ddp.sh` now accepts `NNODES`, `NODE_RANK`, `MASTER_ADDR`, `MASTER_PORT`, and `NUM_PROCS`. Under Slurm, `SLURM_NNODES`, `SLURM_NODEID`, and `SLURM_JOB_NODELIST` are used automatically.
+
+A ready-to-submit Slurm script is available at `propose/sbatch_vlm_sam3_target_object_on_compare_view_4nodes.sh`. By default it targets the local `medium` partition, requests `4` nodes with `8` H200 GPUs per node, creates a `3000`-episode compare subset, and then launches the distributed propose job.
