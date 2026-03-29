@@ -1,4 +1,6 @@
 #!/usr/bin/env python3
+from __future__ import annotations
+
 import argparse
 import csv
 import json
@@ -8,12 +10,34 @@ import random
 import re
 from datetime import datetime
 from pathlib import Path
+import sys
 
 import av
 import numpy as np
 import torch
 from PIL import Image, ImageDraw, ImageFont
 from transformers import AutoProcessor, Qwen3VLForConditionalGeneration
+
+REPO_ROOT = Path(__file__).resolve().parents[1]
+if str(REPO_ROOT) not in sys.path:
+    sys.path.insert(0, str(REPO_ROOT))
+
+try:
+    from propose.distributed_work import slice_work_items
+    from propose.droid_tacc_dataset import list_droid_tacc_episodes
+    from propose.qwen_output_parsing import (
+        build_nonthinking_chat_template,
+        extract_compare_choice_payload,
+        should_retry_compare_choice,
+    )
+except ImportError:
+    from propose.distributed_work import slice_work_items
+    from propose.droid_tacc_dataset import list_droid_tacc_episodes
+    from propose.qwen_output_parsing import (
+        build_nonthinking_chat_template,
+        extract_compare_choice_payload,
+        should_retry_compare_choice,
+    )
 
 
 PROMPT = """You are comparing two synchronized exterior camera views of the same robot episode.
@@ -36,6 +60,24 @@ Return valid JSON only, with this schema:
 {"better_side":"left"|"right"|"tie","confidence":0.0,"reason":"short reason"}
 """
 
+COMPARE_SYSTEM_PROMPT = (
+    "You are a strict visual comparison annotator. "
+    "Do not output chain-of-thought, reasoning, analysis, or <think> tags. "
+    "Return only the final answer requested by the user prompt."
+)
+
+COMPARE_ANSWER_ONLY_PROMPT = """Return a single JSON object only.
+
+Allowed schema:
+{"better_side":"left"|"right"|"tie","confidence":0.0,"reason":"short reason"}
+
+Rules:
+- Do not output analysis.
+- Do not output <think> tags.
+- Do not output markdown fences.
+- Keep reason under 12 words.
+"""
+
 
 def parse_args():
     parser = argparse.ArgumentParser(
@@ -43,8 +85,13 @@ def parse_args():
     )
     parser.add_argument(
         "--model-path",
-        default=os.environ.get("QWEN3_VL_MODEL_PATH", "/DATA2/lulin2/hf_cache/Qwen3-VL-8B-Instruct"),
-        help="Local path to Qwen3-VL-8B-Instruct.",
+        default=os.environ.get("QWEN3_VL_MODEL_PATH", str(REPO_ROOT / "qwen_cache")),
+        help="Local path to Qwen3-VL checkpoint.",
+    )
+    parser.add_argument(
+        "--droid-tacc-root",
+        default=os.environ.get("DROID_TACC_ROOT", str(REPO_ROOT.parent / "droid_tacc")),
+        help="Optional droid_tacc dataset root. When set, compare reads annotation/videos directly from this tree.",
     )
     parser.add_argument(
         "--exterior1-dir",
@@ -98,7 +145,12 @@ def parse_args():
     parser.add_argument(
         "--max-new-tokens",
         type=int,
-        default=160,
+        default=256,
+    )
+    parser.add_argument(
+        "--retry-max-new-tokens",
+        type=int,
+        default=512,
     )
     parser.add_argument(
         "--trust-remote-code",
@@ -128,17 +180,18 @@ def collect_episode_names(dir1: Path, dir2: Path):
     return common
 
 
-def select_episode_names(common_names, num_episodes: int, sample_mode: str, seed: int):
+def select_items(items, num_episodes: int, sample_mode: str, seed: int):
     if num_episodes <= 0:
         raise ValueError("--num-episodes must be > 0")
-    if num_episodes > len(common_names):
+    if num_episodes > len(items):
         raise ValueError(
-            f"Requested {num_episodes} episodes but only found {len(common_names)} paired videos."
+            f"Requested {num_episodes} episodes but only found {len(items)} paired videos."
         )
     if sample_mode == "first":
-        return common_names[:num_episodes]
+        return items[:num_episodes]
     rng = random.Random(seed)
-    return sorted(rng.sample(common_names, num_episodes))
+    indices = sorted(rng.sample(range(len(items)), num_episodes))
+    return [items[index] for index in indices]
 
 
 def sample_video_frames(video_path: Path, num_frames: int):
@@ -212,35 +265,7 @@ def build_comparison_image(left_frames, right_frames, episode_name: str, thumb_w
 
 
 def extract_json(raw_text: str):
-    text = raw_text.strip()
-    try:
-        return json.loads(text)
-    except json.JSONDecodeError:
-        pass
-
-    fenced = re.search(r"```(?:json)?\s*(\{.*?\})\s*```", text, flags=re.DOTALL)
-    if fenced:
-        try:
-            return json.loads(fenced.group(1))
-        except json.JSONDecodeError:
-            pass
-
-    inline = re.search(r"(\{.*\})", text, flags=re.DOTALL)
-    if inline:
-        try:
-            return json.loads(inline.group(1))
-        except json.JSONDecodeError:
-            pass
-
-    lower = text.lower()
-    if "left" in lower and "right" not in lower:
-        return {"better_side": "left", "confidence": None, "reason": text}
-    if "right" in lower and "left" not in lower:
-        return {"better_side": "right", "confidence": None, "reason": text}
-    if "tie" in lower:
-        return {"better_side": "tie", "confidence": None, "reason": text}
-
-    raise ValueError(f"Could not parse model output as JSON: {raw_text}")
+    return extract_compare_choice_payload(raw_text)
 
 
 def move_inputs_to_device(inputs, device):
@@ -250,35 +275,89 @@ def move_inputs_to_device(inputs, device):
     return inputs
 
 
-def load_model_and_processor(model_path: str, trust_remote_code: bool):
+def init_distributed_context() -> tuple[bool, int, int, int]:
+    world_size = int(os.environ.get("WORLD_SIZE", "1"))
+    rank = int(os.environ.get("RANK", "0"))
+    local_rank = int(os.environ.get("LOCAL_RANK", "0"))
+    distributed = world_size > 1
+    if distributed:
+        if torch.cuda.is_available():
+            torch.cuda.set_device(local_rank)
+            backend = "nccl"
+        else:
+            backend = "gloo"
+        if not torch.distributed.is_initialized():
+            torch.distributed.init_process_group(backend=backend)
+    elif torch.cuda.is_available():
+        torch.cuda.set_device(local_rank)
+    return distributed, rank, local_rank, world_size
+
+
+def distributed_barrier(distributed: bool) -> None:
+    if distributed and torch.distributed.is_initialized():
+        torch.distributed.barrier()
+
+
+def cleanup_distributed(distributed: bool) -> None:
+    if distributed and torch.distributed.is_initialized():
+        torch.distributed.destroy_process_group()
+
+
+def load_model_and_processor(model_path: str, trust_remote_code: bool, device_index: int | None):
     dtype = torch.bfloat16 if torch.cuda.is_available() else torch.float32
+    kwargs = {
+        "torch_dtype": dtype,
+        "local_files_only": True,
+        "trust_remote_code": trust_remote_code,
+    }
+    if torch.cuda.is_available() and device_index is not None:
+        kwargs["device_map"] = {"": device_index}
+    else:
+        kwargs["device_map"] = "auto"
     model = Qwen3VLForConditionalGeneration.from_pretrained(
         model_path,
-        torch_dtype=dtype,
-        device_map="auto",
-        local_files_only=True,
-        trust_remote_code=trust_remote_code,
+        **kwargs,
     )
     processor = AutoProcessor.from_pretrained(
         model_path,
         local_files_only=True,
         trust_remote_code=trust_remote_code,
     )
+    if hasattr(processor, "chat_template"):
+        processor.nonthinking_chat_template = build_nonthinking_chat_template(processor.chat_template)
     return model, processor
 
 
-def infer_choice(model, processor, comparison_image_path: Path, max_new_tokens: int):
-    messages = [
+def build_compare_messages(comparison_image_path: Path, answer_only: bool = False) -> list[dict]:
+    user_prompt = COMPARE_ANSWER_ONLY_PROMPT if answer_only else PROMPT
+    return [
+        {
+            "role": "system",
+            "content": [
+                {"type": "text", "text": COMPARE_SYSTEM_PROMPT},
+            ],
+        },
         {
             "role": "user",
             "content": [
                 {"type": "image", "image": str(comparison_image_path)},
-                {"type": "text", "text": PROMPT},
+                {"type": "text", "text": user_prompt},
             ],
         }
     ]
+
+
+def generate_compare_output(
+    model,
+    processor,
+    comparison_image_path: Path,
+    max_new_tokens: int,
+    answer_only: bool = False,
+) -> str:
+    messages = build_compare_messages(comparison_image_path, answer_only=answer_only)
     inputs = processor.apply_chat_template(
         messages,
+        chat_template=getattr(processor, "nonthinking_chat_template", None),
         tokenize=True,
         add_generation_prompt=True,
         return_dict=True,
@@ -298,7 +377,40 @@ def infer_choice(model, processor, comparison_image_path: Path, max_new_tokens: 
         skip_special_tokens=True,
         clean_up_tokenization_spaces=False,
     )[0]
-    parsed = extract_json(output_text)
+    return output_text
+
+
+def infer_choice(model, processor, comparison_image_path: Path, max_new_tokens: int, retry_max_new_tokens: int):
+    budgets = [max_new_tokens]
+    if retry_max_new_tokens > max_new_tokens:
+        budgets.append(retry_max_new_tokens)
+        budgets.append(max(retry_max_new_tokens * 2, retry_max_new_tokens + 512))
+    budgets = list(dict.fromkeys(budgets))
+
+    last_error: ValueError | None = None
+    output_text = ""
+    parsed = None
+    for attempt_index, budget in enumerate(budgets):
+        output_text = generate_compare_output(model, processor, comparison_image_path, budget, answer_only=False)
+        try:
+            parsed = extract_json(output_text)
+            break
+        except ValueError as exc:
+            last_error = exc
+            should_retry = should_retry_compare_choice(output_text) and attempt_index < len(budgets) - 1
+            if not should_retry:
+                break
+
+    if parsed is None:
+        output_text = generate_compare_output(
+            model,
+            processor,
+            comparison_image_path,
+            retry_max_new_tokens,
+            answer_only=True,
+        )
+        parsed = extract_json(output_text)
+
     return output_text, parsed
 
 
@@ -328,29 +440,64 @@ def write_json(path: Path, payload):
     path.write_text(json.dumps(payload, indent=2, ensure_ascii=False) + "\n")
 
 
+def build_episode_records(args):
+    droid_tacc_root = Path(args.droid_tacc_root) if args.droid_tacc_root else None
+    if droid_tacc_root is not None and droid_tacc_root.exists():
+        episodes = list_droid_tacc_episodes(droid_tacc_root)
+        selected = select_items(episodes, args.num_episodes, args.sample_mode, args.seed)
+        return [
+            {
+                "episode": episode.episode_id,
+                "episode_file": f"{episode.episode_id}.mp4",
+                "exterior1_path": episode.exterior1_path,
+                "exterior2_path": episode.exterior2_path,
+            }
+            for episode in selected
+        ], {"droid_tacc_root": str(droid_tacc_root)}
+
+    dir1 = Path(args.exterior1_dir)
+    dir2 = Path(args.exterior2_dir)
+    common_names = collect_episode_names(dir1, dir2)
+    selected_names = select_items(common_names, args.num_episodes, args.sample_mode, args.seed)
+    return [
+        {
+            "episode": Path(name).stem,
+            "episode_file": name,
+            "exterior1_path": dir1 / name,
+            "exterior2_path": dir2 / name,
+        }
+        for name in selected_names
+    ], {"exterior1_dir": str(dir1), "exterior2_dir": str(dir2)}
+
+
 def main():
     args = parse_args()
     out_dir = ensure_output_dir(args.output_dir)
-    dir1 = Path(args.exterior1_dir)
-    dir2 = Path(args.exterior2_dir)
-    rng = random.Random(args.seed)
+    distributed, rank, local_rank, world_size = init_distributed_context()
+    rng = random.Random(args.seed + rank)
 
-    common_names = collect_episode_names(dir1, dir2)
-    selected_names = select_episode_names(common_names, args.num_episodes, args.sample_mode, args.seed)
-    (out_dir / "selected_episodes.txt").write_text("\n".join(selected_names) + "\n")
+    episode_records, summary_inputs = build_episode_records(args)
+    if rank == 0:
+        (out_dir / "selected_episodes.txt").write_text(
+            "\n".join(record["episode"] for record in episode_records) + "\n",
+            encoding="utf-8",
+        )
+    local_records = slice_work_items(episode_records, rank, world_size)
 
-    print(f"Loading model from {args.model_path}", flush=True)
-    model, processor = load_model_and_processor(args.model_path, args.trust_remote_code)
-    print("Model loaded", flush=True)
+    print(f"[rank {rank}/{world_size}] Loading model from {args.model_path}", flush=True)
+    model, processor = load_model_and_processor(args.model_path, args.trust_remote_code, local_rank if torch.cuda.is_available() else None)
+    print(f"[rank {rank}] Model loaded", flush=True)
 
     results = []
-    for idx, episode_name in enumerate(selected_names):
-        print(f"[{idx + 1}/{len(selected_names)}] {episode_name}", flush=True)
-        path1 = dir1 / episode_name
-        path2 = dir2 / episode_name
+    for idx, record in enumerate(local_records):
+        episode_name = record["episode_file"]
+        global_idx = episode_records.index(record)
+        print(f"[rank {rank}] [{idx + 1}/{len(local_records)}] {episode_name}", flush=True)
+        path1 = Path(record["exterior1_path"])
+        path2 = Path(record["exterior2_path"])
         frames1 = sample_video_frames(path1, args.num_frames)
         frames2 = sample_video_frames(path2, args.num_frames)
-        left_source, right_source = choose_layout(idx, args.presentation_mode, rng)
+        left_source, right_source = choose_layout(global_idx, args.presentation_mode, rng)
         left_frames = frames1 if left_source == "exterior_1_left" else frames2
         right_frames = frames2 if right_source == "exterior_2_left" else frames1
         comparison = build_comparison_image(left_frames, right_frames, episode_name, args.thumb_width)
@@ -361,12 +508,13 @@ def main():
             processor=processor,
             comparison_image_path=comparison_path,
             max_new_tokens=args.max_new_tokens,
+            retry_max_new_tokens=args.retry_max_new_tokens,
         )
         better_side = parsed.get("better_side")
         better_view = map_side_to_view(better_side, left_source, right_source)
         result = {
-            "episode": Path(episode_name).stem,
-            "episode_file": episode_name,
+            "episode": record["episode"],
+            "episode_file": record["episode_file"],
             "left_source": left_source,
             "right_source": right_source,
             "better_side": better_side,
@@ -375,15 +523,30 @@ def main():
             "reason": parsed.get("reason"),
             "comparison_image": str(comparison_path),
             "raw_output": raw_output,
+            "row_index": global_idx,
         }
         results.append(result)
         print(
-            f"  -> better_side={better_side} better_view={better_view} confidence={result['confidence']} reason={result['reason']}",
+            f"[rank {rank}] -> better_side={better_side} better_view={better_view} confidence={result['confidence']} reason={result['reason']}",
             flush=True,
         )
 
+    gathered_results = [None] * world_size if distributed else [results]
+    if distributed:
+        torch.distributed.all_gather_object(gathered_results, results)
+        distributed_barrier(distributed)
+
+    if rank != 0:
+        cleanup_distributed(distributed)
+        return
+
+    merged_results = []
+    for shard in gathered_results:
+        merged_results.extend(shard or [])
+    merged_results.sort(key=lambda row: row.get("row_index", 0))
+
     with (out_dir / "results.jsonl").open("w", encoding="utf-8") as f:
-        for row in results:
+        for row in merged_results:
             f.write(json.dumps(row, ensure_ascii=False) + "\n")
 
     with (out_dir / "results.csv").open("w", newline="", encoding="utf-8") as f:
@@ -403,29 +566,31 @@ def main():
             ],
         )
         writer.writeheader()
-        for row in results:
+        for row in merged_results:
+            row = {key: value for key, value in row.items() if key != "row_index"}
             writer.writerow(row)
 
     counts = {}
     side_counts = {}
-    for row in results:
+    for row in merged_results:
         counts[row["better_view"]] = counts.get(row["better_view"], 0) + 1
         side_counts[row["better_side"]] = side_counts.get(row["better_side"], 0) + 1
 
     summary = {
         "model_path": args.model_path,
-        "exterior1_dir": str(dir1),
-        "exterior2_dir": str(dir2),
-        "num_episodes": len(selected_names),
+        "num_episodes": len(merged_results),
         "sample_mode": args.sample_mode,
         "presentation_mode": args.presentation_mode,
         "seed": args.seed,
-        "selected_episodes": selected_names,
+        "selected_episodes": [record["episode"] for record in episode_records],
         "counts": counts,
         "side_counts": side_counts,
+        "world_size": world_size,
     }
+    summary.update(summary_inputs)
     write_json(out_dir / "summary.json", summary)
     print(f"Done. Results written to {out_dir}", flush=True)
+    cleanup_distributed(distributed)
 
 
 if __name__ == "__main__":
