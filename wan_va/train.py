@@ -1,9 +1,9 @@
 # Copyright 2024-2025 The Robbyant Team Authors. All rights reserved.
 import argparse
+import copy
 import os
 import sys
 from pathlib import Path
-import wandb
 
 import torch
 import torch.distributed as dist
@@ -30,9 +30,6 @@ from distributed.util import (
     dist_max
 )
 from einops import rearrange
-from modules.utils import (
-    load_transformer,
-)
 from utils import (
     init_logger, 
     logger, 
@@ -50,6 +47,7 @@ import gc
 class Trainer:
     def __init__(self, config):
         if config.enable_wandb and config.rank == 0:
+            import wandb
             wandb.login(host=os.environ['WANDB_BASE_URL'], key=os.environ['WANDB_API_KEY'])
             self.wandb = wandb
             self.wandb.init(
@@ -81,10 +79,12 @@ class Trainer:
         else:
             transformer_path = os.path.join(config.wan22_pretrained_model_name_or_path, 'transformer')
 
+        from modules.utils import load_transformer
         self.transformer = load_transformer(
             transformer_path,
             torch_dtype=torch.float32,
             torch_device='cpu',
+            action_dim=config.action_dim,
         )
 
         logger.info("Setting up activation checkpointing ...")
@@ -118,7 +118,12 @@ class Trainer:
 
         # Setup dataloaders
         logger.info("Setting up datasets...")
-        train_dataset = MultiLatentLeRobotDataset(config=config)
+        dataset_init_worker = resolve_dataset_init_worker(config)
+        logger.info(f"Using dataset init workers: {dataset_init_worker}")
+        train_dataset = MultiLatentLeRobotDataset(
+            config=config,
+            num_init_worker=dataset_init_worker,
+        )
         train_sampler = DistributedSampler(
             train_dataset,
             num_replicas=config.world_size,
@@ -237,9 +242,11 @@ class Trainer:
         latent_dict['text_emb'] = batch_dict['text_emb']
         action_dict['text_emb'] = batch_dict['text_emb']
         action_dict['actions_mask'] = batch_dict['actions_mask']
+        object_dict = batch_dict['object_dict']
 
         input_dict = {
             'latent_dict': latent_dict,
+            'object_dict': object_dict,
             'action_dict': action_dict,
             'chunk_size': torch.randint(1, 5, (1,)).item(),
             'window_size': torch.randint(4, 65, (1,)).item(),
@@ -248,9 +255,18 @@ class Trainer:
 
     def convert_input_format(self, input_dict):
         """Convert input dict to match transformer input format if needed."""
-        for key, value in input_dict.items():
-            input_dict[key] = value.to(self.device)#.to(self.dtype)
-        return input_dict
+        return self._move_to_device(input_dict)
+
+    def _move_to_device(self, value):
+        if torch.is_tensor(value):
+            return value.to(self.device)
+        if isinstance(value, dict):
+            return {key: self._move_to_device(inner_value) for key, inner_value in value.items()}
+        if isinstance(value, list):
+            return [self._move_to_device(inner_value) for inner_value in value]
+        if isinstance(value, tuple):
+            return tuple(self._move_to_device(inner_value) for inner_value in value)
+        return value
 
     def compute_loss(self,
         input_dict,
@@ -264,7 +280,10 @@ class Trainer:
                         input_dict['latent_dict']['targets'].shape[-1], batch_size=latent_pred.shape[0])
         Bn, Fn = input_dict['latent_dict']['timesteps'].shape
         latent_loss_weight = self.train_scheduler_latent.training_weight(input_dict['latent_dict']['timesteps'].flatten()).reshape(Bn, Fn)
-        action_loss_weight = self.train_scheduler_action.training_weight(input_dict['action_dict']['timesteps'].flatten()).reshape(Bn, Fn)
+        Ba, Fa = input_dict['action_dict']['timesteps'].shape
+        action_loss_weight = self.train_scheduler_action.training_weight(
+            input_dict['action_dict']['timesteps'].flatten()
+        ).reshape(Ba, Fa)
 
         # Frame-wise video loss calculation
         latent_loss = F.mse_loss(latent_pred.float(), input_dict['latent_dict']['targets'].float().detach(), reduction='none')
@@ -299,11 +318,7 @@ class Trainer:
         input_dict = self._prepare_input_dict(batch)
         
         should_sync = (batch_idx + 1) % self.gradient_accumulation_steps == 0
-        
-        if not should_sync:
-            self.transformer.set_requires_gradient_sync(False)
-        else:
-            self.transformer.set_requires_gradient_sync(True)
+        self._set_gradient_sync(should_sync)
 
         output = self.transformer(input_dict, train_mode=True)
         latent_loss, action_loss = self.compute_loss(input_dict, output)
@@ -326,6 +341,10 @@ class Trainer:
             losses['should_log'] = False
 
         return losses
+
+    def _set_gradient_sync(self, should_sync):
+        if hasattr(self.transformer, "set_requires_gradient_sync"):
+            self.transformer.set_requires_gradient_sync(should_sync)
 
     def save_checkpoint(self,):
         """Save model checkpoint in the same format as pretrained model."""
@@ -502,33 +521,18 @@ class Trainer:
         logger.info("Training completed!")
 
 
-def run(args):
-    """Main entry point."""
-    config = VA_CONFIGS[args.config_name]
-
-    rank = int(os.getenv("RANK", 0))
-    local_rank = int(os.environ.get('LOCAL_RANK', 0))
-    world_size = int(os.environ.get("WORLD_SIZE", 1))
-
-    init_distributed(world_size, local_rank, rank)
-
-    config.rank = rank
-    config.local_rank = local_rank
-    config.world_size = world_size
-
-    if args.save_root is not None:
-        config.save_root = args.save_root
-
-    if rank == 0:
-        logger.info(f"Using config: {args.config_name}")
-        logger.info(f"World size: {world_size}, Local rank: {local_rank}")
-
-    trainer = Trainer(config)
-    trainer.train()
+def _parse_bool(value):
+    if isinstance(value, bool):
+        return value
+    normalized = str(value).strip().lower()
+    if normalized in {"1", "true", "yes", "y", "on"}:
+        return True
+    if normalized in {"0", "false", "no", "n", "off"}:
+        return False
+    raise argparse.ArgumentTypeError(f"Invalid boolean value: {value}")
 
 
-def main():
-    """Parse arguments and run training."""
+def build_arg_parser():
     parser = argparse.ArgumentParser(description="Train WAN model for robotics")
     parser.add_argument(
         "--config-name",
@@ -542,7 +546,146 @@ def main():
         default=None,
         help="Root directory for saving checkpoints",
     )
+    parser.add_argument("--dataset-path", type=str, default=None)
+    parser.add_argument("--empty-emb-path", type=str, default=None)
+    parser.add_argument("--pretrained-root", type=str, default=None)
+    parser.add_argument("--resume-from", type=str, default=None)
+    parser.add_argument("--num-steps", type=int, default=None)
+    parser.add_argument("--batch-size", type=int, default=None)
+    parser.add_argument("--gradient-accumulation-steps", type=int, default=None)
+    parser.add_argument("--load-worker", type=int, default=None)
+    parser.add_argument("--dataset-init-worker", type=int, default=None)
+    parser.add_argument("--enable-wandb", type=_parse_bool, default=None)
+    return parser
 
+
+def build_config(args):
+    config = copy.deepcopy(VA_CONFIGS[args.config_name])
+
+    if args.save_root is not None:
+        config.save_root = args.save_root
+    if args.dataset_path is not None:
+        config.dataset_path = args.dataset_path
+    if args.empty_emb_path is not None:
+        config.empty_emb_path = args.empty_emb_path
+    if args.pretrained_root is not None:
+        config.wan22_pretrained_model_name_or_path = args.pretrained_root
+    if args.resume_from is not None:
+        config.resume_from = args.resume_from
+    if args.num_steps is not None:
+        config.num_steps = args.num_steps
+    if args.batch_size is not None:
+        config.batch_size = args.batch_size
+    if args.gradient_accumulation_steps is not None:
+        config.gradient_accumulation_steps = args.gradient_accumulation_steps
+    if args.load_worker is not None:
+        config.load_worker = args.load_worker
+    if args.dataset_init_worker is not None:
+        config.dataset_init_worker = args.dataset_init_worker
+    if args.enable_wandb is not None:
+        config.enable_wandb = args.enable_wandb
+
+    return config
+
+
+def _is_placeholder_pretrained_root(path_value):
+    return path_value in {None, "", "/path/to/pretrained/model"}
+
+
+def _validate_pretrained_root(pretrained_root):
+    required_paths = [
+        "transformer/config.json",
+    ]
+    missing = [
+        rel_path for rel_path in required_paths
+        if not os.path.exists(os.path.join(pretrained_root, rel_path))
+    ]
+    return missing
+
+
+def resolve_pretrained_root(args, config):
+    cli_root = getattr(args, "pretrained_root", None)
+    env_root = os.getenv("WAN22_PRETRAINED_MODEL_NAME_OR_PATH")
+    config_root = getattr(config, "wan22_pretrained_model_name_or_path", None)
+    repo_ckpt_root = str(Path(__file__).resolve().parent.parent / "ckpt")
+
+    candidate_roots = []
+    if cli_root:
+        candidate_roots.append(("cli", cli_root))
+    if env_root:
+        candidate_roots.append(("env", env_root))
+    if not _is_placeholder_pretrained_root(config_root):
+        candidate_roots.append(("config", config_root))
+    candidate_roots.append(("repo_default", repo_ckpt_root))
+
+    checked = []
+    for source, root in candidate_roots:
+        root = os.path.abspath(root)
+        missing = _validate_pretrained_root(root)
+        checked.append((source, root, missing))
+        if not missing:
+            return root
+
+    details = "; ".join(
+        f"{source}={root} missing[{', '.join(missing)}]"
+        for source, root, missing in checked
+    )
+    raise FileNotFoundError(
+        "Unable to resolve a valid pretrained model root for training. "
+        "Provide --pretrained-root or set WAN22_PRETRAINED_MODEL_NAME_OR_PATH. "
+        f"Checked: {details}"
+    )
+
+
+def resolve_dataset_init_worker(config):
+    configured = getattr(config, "dataset_init_worker", None)
+    world_size = max(1, int(getattr(config, "world_size", 1)))
+    if world_size > 1:
+        # Each distributed rank already initializes its own dataset instance.
+        # Spawning an extra local Pool per rank has proven unstable at 128-GPU
+        # scale because worker-returned dataset objects carry CPU torch storage.
+        return 1
+    if configured is not None:
+        return max(1, int(configured))
+    load_worker = getattr(config, "load_worker", 0)
+    if load_worker <= 0:
+        return 1
+    return min(int(load_worker), 8)
+
+
+def run(args):
+    """Main entry point."""
+    config = build_config(args)
+
+    rank = int(os.getenv("RANK", 0))
+    local_rank = int(os.environ.get('LOCAL_RANK', 0))
+    world_size = int(os.environ.get("WORLD_SIZE", 1))
+
+    init_distributed(world_size, local_rank, rank)
+
+    try:
+        config.rank = rank
+        config.local_rank = local_rank
+        config.world_size = world_size
+        config.wan22_pretrained_model_name_or_path = resolve_pretrained_root(args, config)
+
+        if args.save_root is not None:
+            config.save_root = args.save_root
+
+        if rank == 0:
+            logger.info(f"Using config: {args.config_name}")
+            logger.info(f"World size: {world_size}, Local rank: {local_rank}")
+
+        trainer = Trainer(config)
+        trainer.train()
+    finally:
+        if dist.is_initialized():
+            dist.destroy_process_group()
+
+
+def main():
+    """Parse arguments and run training."""
+    parser = build_arg_parser()
     args = parser.parse_args()
     run(args)
 

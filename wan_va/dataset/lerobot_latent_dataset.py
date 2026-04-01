@@ -47,6 +47,8 @@ def construct_lerobot_multi_processor(config,
     )
     repo_list = recursive_find_file(config.dataset_path, 'info.json')
     repo_list = [v.split('/meta/info.json')[0] for v in repo_list]
+    if num_init_worker <= 1:
+        return [construct_func(repo_id) for repo_id in repo_list]
     with Pool(num_init_worker) as pool:
         datasets_out_lst = pool.map(construct_func, repo_list)
                 
@@ -146,6 +148,7 @@ class LatentLeRobotDataset(LeRobotDataset):
         self.config = config
         self.cfg_prob = config.cfg_prob
         self.used_video_keys = config.obs_cam_keys
+        self.object_video_key = getattr(config, "object_video_key", "observation.images.object_rgb_high")
         self.q01 = np.array(config.norm_stat['q01'], dtype='float')[None]
         self.q99 = np.array(config.norm_stat['q99'], dtype='float')[None]
         self._hf_torch_view = self.hf_dataset.with_format(
@@ -181,7 +184,8 @@ class LatentLeRobotDataset(LeRobotDataset):
     def _check_meta(self, start_frame, end_frame, episode_index):
         episode_chunk = self.meta.get_episode_chunk(episode_index)
         latent_path = Path(self.latent_path) / f"chunk-{episode_chunk:03d}"
-        for key in self.used_video_keys:
+        required_keys = list(self.used_video_keys) + [self.object_video_key]
+        for key in required_keys:
             cur_path = latent_path / key
             latent_file = (
                 cur_path / f"episode_{episode_index:06d}_{start_frame}_{end_frame}.pth"
@@ -220,6 +224,13 @@ class LatentLeRobotDataset(LeRobotDataset):
             out[key] = latent_data
         
         return self._flatten_latent_dict(out)
+
+    def _get_range_object_latent_data(self, start_frame, end_frame, episode_index):
+        episode_chunk = self.meta.get_episode_chunk(episode_index)
+        latent_path = Path(self.latent_path) / f"chunk-{episode_chunk:03d}" / self.object_video_key
+        latent_file = latent_path / f"episode_{episode_index:06d}_{start_frame}_{end_frame}.pth"
+        assert os.path.exists(latent_file)
+        return torch.load(latent_file, weights_only=False)
     
         
     def _cat_video_latents(self,
@@ -252,6 +263,25 @@ class LatentLeRobotDataset(LeRobotDataset):
             text_emb = text_emb,
         )
         return out_dict
+
+    def _build_object_condition_dict(self, object_data):
+        latent = object_data["latent"]
+        latent_num_frames = object_data["latent_num_frames"]
+        latent_height = object_data["latent_height"]
+        latent_width = object_data["latent_width"]
+        latent = rearrange(
+            latent,
+            "(f h w) c -> c f h w",
+            f=latent_num_frames,
+            h=latent_height,
+            w=latent_width,
+        )
+        return dict(
+            latents=latent,
+            visibility=object_data["visibility"],
+            confidence=object_data["confidence"],
+            frame_ids=object_data["frame_ids"],
+        )
     
     def _action_post_process(self, local_start_frame, local_end_frame, latent_frame_ids, action):
         act_shift = int(latent_frame_ids[0] - local_start_frame)
@@ -261,6 +291,17 @@ class LatentLeRobotDataset(LeRobotDataset):
             left_action = get_relative_pose(action[:, :7])
             right_action = get_relative_pose(action[:, 8:15])
             action = np.concatenate([left_action, action[:, 7:8], right_action, action[:, 15:16]], axis=1)
+        elif self.config.action_dim == 7 and action.shape[1] != 7:
+            # Keep DROID training compatible with legacy LeRobot shards that were
+            # previously converted into wider LingBot action layouts.
+            if action.shape[1] >= 29:
+                action = np.concatenate([action[:, :6], action[:, 28:29]], axis=1)
+            elif action.shape[1] >= 15:
+                action = np.concatenate([action[:, :6], action[:, 14:15]], axis=1)
+            else:
+                raise ValueError(
+                    f"Unsupported legacy DROID action width {action.shape[1]} for 7D conversion"
+                )
         action = np.pad(action, pad_width=((frame_stride * 4, 0), (0, 0)), mode='constant', constant_values=0)
 
         latent_frame_num = (len(latent_frame_ids) - 1) // 4 + 1
@@ -271,11 +312,15 @@ class LatentLeRobotDataset(LeRobotDataset):
         assert action.shape[0] == required_action_num
 
 
-        action_paded = np.pad(action, ((0, 0), (0, 1)), mode='constant', constant_values=0)
-        action_mask_padded = np.pad(action_mask, ((0, 0), (0, 1)), mode='constant', constant_values=0)
+        if hasattr(self.config, "inverse_used_action_channel_ids"):
+            action_paded = np.pad(action, ((0, 0), (0, 1)), mode='constant', constant_values=0)
+            action_mask_padded = np.pad(action_mask, ((0, 0), (0, 1)), mode='constant', constant_values=0)
+            action_aligned = action_paded[:, self.config.inverse_used_action_channel_ids]
+            action_mask_aligned = action_mask_padded[:, self.config.inverse_used_action_channel_ids]
+        else:
+            action_aligned = action
+            action_mask_aligned = action_mask
 
-        action_aligned = action_paded[:, self.config.inverse_used_action_channel_ids]
-        action_mask_aligned = action_mask_padded[:, self.config.inverse_used_action_channel_ids]
         action_aligned = (action_aligned - self.q01) / (
                 self.q99 - self.q01 + 1e-6) * 2. - 1.
         action_aligned = rearrange(action_aligned, "(f n) c -> c f n 1", f=latent_frame_num)
@@ -293,6 +338,7 @@ class LatentLeRobotDataset(LeRobotDataset):
         local_end_frame = end_frame
 
         ori_data_dict = self._get_range_latent_data(start_frame, end_frame, episode_index)
+        object_data_dict = self._get_range_object_latent_data(start_frame, end_frame, episode_index)
 
         latent_frame_ids = ori_data_dict[f"{self.used_video_keys[0]}.frame_ids"]
         start_frame = self._get_global_idx(episode_index, start_frame)
@@ -305,6 +351,7 @@ class LatentLeRobotDataset(LeRobotDataset):
         out_dict['actions'], out_dict['actions_mask'] = self._action_post_process(local_start_frame, local_end_frame, latent_frame_ids, ori_data_dict['action'])
 
         out_dict['latents'] = out_dict['latents'].permute(3, 0, 1, 2)
+        out_dict["object_dict"] = self._build_object_condition_dict(object_data_dict)
         return out_dict
 
     def __len__(self):

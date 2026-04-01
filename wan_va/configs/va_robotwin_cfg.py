@@ -20,6 +20,12 @@ va_robotwin_cfg.obs_cam_keys = [
     'observation.images.cam_high', 'observation.images.cam_left_wrist',
     'observation.images.cam_right_wrist'
 ]
+va_robotwin_cfg.object_video_key = 'observation.images.object_rgb_high'
+va_robotwin_cfg.object_dropout_prob = 0.1
+va_robotwin_cfg.object_occlusion_aug_prob = 0.1
+va_robotwin_cfg.object_confidence_jitter_prob = 0.1
+va_robotwin_cfg.object_high_conf_thres = 0.8
+va_robotwin_cfg.object_low_conf_thres = 0.2
 va_robotwin_cfg.guidance_scale = 5
 va_robotwin_cfg.action_guidance_scale = 1
 
