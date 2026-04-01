@@ -5,6 +5,11 @@ import sys
 import time
 from functools import partial
 from pathlib import Path
+
+from wan_va.flash_attn_compat import install_flash_attn_stub_if_needed
+
+install_flash_attn_stub_if_needed()
+
 from PIL import Image
 from diffusers.video_processor import VideoProcessor
 from diffusers.utils import export_to_video
@@ -12,7 +17,6 @@ from diffusers.utils import export_to_video
 import numpy as np
 import torch
 import torch.nn.functional as F
-from diffusers.pipelines.wan.pipeline_wan import prompt_clean
 from einops import rearrange
 from tqdm import tqdm
 
@@ -21,13 +25,6 @@ sys.path.append(os.path.dirname(os.path.abspath(__file__)))
 from configs import VA_CONFIGS
 from distributed.fsdp import shard_model
 from distributed.util import _configure_model, init_distributed
-from modules.utils import (
-    WanVAEStreamingWrapper,
-    load_text_encoder,
-    load_tokenizer,
-    load_transformer,
-    load_vae,
-)
 from utils import (
     FlowMatchScheduler,
     data_seq_to_patch,
@@ -90,6 +87,13 @@ class VA_Server:
         self.scheduler.set_timesteps(1000, training=True)
         self.action_scheduler.set_timesteps(1000, training=True)
 
+        from modules.utils import (
+            WanVAEStreamingWrapper,
+            load_text_encoder,
+            load_tokenizer,
+            load_transformer,
+            load_vae,
+        )
         self.vae = load_vae(
             os.path.join(job_config.wan22_pretrained_model_name_or_path,
                          'vae'),
@@ -114,6 +118,7 @@ class VA_Server:
                          'transformer'),
             torch_dtype=self.dtype,
             torch_device=self.device,
+            action_dim=job_config.action_dim,
         )
         shard_fn = shard_model
         self.transformer = _configure_model(model=self.transformer,
@@ -146,6 +151,7 @@ class VA_Server:
         dtype = dtype or self.dtype
 
         prompt = [prompt] if isinstance(prompt, str) else prompt
+        from diffusers.pipelines.wan.pipeline_wan import prompt_clean
         prompt = [prompt_clean(u) for u in prompt]
         batch_size = len(prompt)
 
@@ -252,16 +258,76 @@ class VA_Server:
         latents = ((latents.float() - latents_mean) * latents_std).to(latents)
         return latents
 
+    def _encode_video_with_vae(self, video: torch.Tensor) -> torch.Tensor:
+        vae_device = next(self.vae.parameters()).device
+        posterior = self.vae.encode(
+            video.to(vae_device).to(self.dtype),
+            return_dict=False,
+        )[0]
+        mu = posterior.mode()
+        latents_mean = torch.tensor(self.vae.config.latents_mean).to(mu.device)
+        latents_std = torch.tensor(self.vae.config.latents_std).to(mu.device)
+        mu_norm = self.normalize_latents(mu, latents_mean, 1.0 / latents_std)
+        return mu_norm.to(self.device)
+
+    @staticmethod
+    def _align_object_signal_to_latent_frames(
+        signal,
+        num_raw_frames: int,
+        num_latent_frames: int,
+        device: torch.device,
+    ) -> torch.Tensor:
+        signal = torch.as_tensor(signal, dtype=torch.float32, device=device).flatten()
+        if signal.numel() == num_latent_frames:
+            return signal
+        if signal.numel() == 0:
+            return torch.ones((num_latent_frames,), dtype=torch.float32, device=device)
+        if signal.numel() == 1:
+            return signal.repeat(num_latent_frames)
+        if signal.numel() == num_raw_frames:
+            source_frame_ids = [0]
+            for latent_idx in range(1, num_latent_frames):
+                source_frame_ids.append(1 + (latent_idx - 1) * 4)
+            source_frame_ids = [min(idx, signal.numel() - 1) for idx in source_frame_ids]
+            return signal[source_frame_ids]
+        if signal.numel() > num_latent_frames:
+            indices = torch.linspace(
+                0,
+                signal.numel() - 1,
+                steps=num_latent_frames,
+                device=device,
+            ).round().long()
+            return signal[indices]
+        padded = torch.empty((num_latent_frames,), dtype=torch.float32, device=device)
+        padded[:signal.numel()] = signal
+        padded[signal.numel():] = signal[-1]
+        return padded
+
     def preprocess_action(self, action):
         action_model_input = torch.from_numpy(action)
-        CA, FA, HA = action_model_input.shape  # C, F, H
-        action_model_input_paded = F.pad(action_model_input,
-                                         [0, 0, 0, 0, 0, 1],
-                                         mode='constant',
-                                         value=0)
+        if self.job_config.action_dim == 7 and action_model_input.shape[0] != 7:
+            if action_model_input.shape[0] >= 29:
+                action_model_input = torch.cat(
+                    [action_model_input[:6], action_model_input[28:29]],
+                    dim=0,
+                )
+            elif action_model_input.shape[0] >= 15:
+                action_model_input = torch.cat(
+                    [action_model_input[:6], action_model_input[14:15]],
+                    dim=0,
+                )
+            else:
+                raise ValueError(
+                    f"Unsupported legacy DROID action width {action_model_input.shape[0]} for 7D conversion"
+                )
 
-        action_model_input = action_model_input_paded[
-            self.job_config.inverse_used_action_channel_ids]
+        if hasattr(self.job_config, "inverse_used_action_channel_ids"):
+            action_model_input_paded = F.pad(action_model_input,
+                                             [0, 0, 0, 0, 0, 1],
+                                             mode='constant',
+                                             value=0)
+            action_model_input = action_model_input_paded[
+                self.job_config.inverse_used_action_channel_ids]
 
         if self.action_norm_method == 'quantiles':
             action_model_input = (action_model_input - self.actions_q01) / (
@@ -280,22 +346,46 @@ class VA_Server:
         else:
             raise NotImplementedError
         action = action.squeeze(0).detach().cpu().numpy()
-        return action[self.job_config.used_action_channel_ids]
+        if hasattr(self.job_config, "used_action_channel_ids"):
+            return action[self.job_config.used_action_channel_ids]
+        return action
+
+    def _get_initial_action_cond(self, obs):
+        if "state" in obs and obs["state"] is not None:
+            return self.preprocess_action(obs["state"])
+        zero_action = np.zeros(
+            (self.job_config.action_dim, 1, self.action_per_frame),
+            dtype=np.float32,
+        )
+        return self.preprocess_action(zero_action)
     
     def _repeat_input_for_cfg(self, input_dict):
         if self.use_cfg:
+            if 'latents' in input_dict:
+                input_dict['latents'] = input_dict['latents'].repeat(2, 1, 1, 1, 1)
             input_dict['noisy_latents'] = input_dict['noisy_latents'].repeat(2, 1, 1, 1, 1)
             input_dict['text_emb'] = torch.cat([self.prompt_embeds.to(self.dtype).clone(), self.negative_prompt_embeds.to(self.dtype).clone()], dim=0)
             input_dict['grid_id'] = input_dict['grid_id'][None].repeat(2, 1, 1)
             input_dict['timesteps'] = input_dict['timesteps'][None].repeat(2, 1)
+            if 'visibility' in input_dict:
+                input_dict['visibility'] = input_dict['visibility'].repeat(2, 1)
+            if 'confidence' in input_dict:
+                input_dict['confidence'] = input_dict['confidence'].repeat(2, 1)
         else:
             input_dict['grid_id'] = input_dict['grid_id'][None]
             input_dict['timesteps'] = input_dict['timesteps'][None]
+            if 'visibility' in input_dict and input_dict['visibility'].ndim == 1:
+                input_dict['visibility'] = input_dict['visibility'][None]
+            if 'confidence' in input_dict and input_dict['confidence'].ndim == 1:
+                input_dict['confidence'] = input_dict['confidence'][None]
         return input_dict
 
     def _prepare_latent_input(self,
                               latent_model_input,
                               action_model_input,
+                              object_model_input=None,
+                              object_visibility=None,
+                              object_confidence=None,
                               latent_t=0,
                               action_t=0,
                               latent_cond=None,
@@ -325,6 +415,41 @@ class VA_Server:
                     'noisy_latents'][:, :, 0:1] = latent_cond[:, :, 0:1]
                 input_dict['latent_res_lst']['timesteps'][0:1] *= 0
 
+        if object_model_input is not None:
+            if object_visibility is None:
+                object_visibility = torch.ones([object_model_input.shape[2]], dtype=torch.float32, device=self.device)
+            if object_confidence is None:
+                object_confidence = torch.ones([object_model_input.shape[2]], dtype=torch.float32, device=self.device)
+            object_visibility = object_visibility.to(self.device)
+            object_confidence = object_confidence.to(self.device)
+            if object_visibility.ndim == 1:
+                object_visibility = object_visibility[None]
+            if object_confidence.ndim == 1:
+                object_confidence = object_confidence[None]
+            input_dict['object_res_lst'] = {
+                'latents':
+                object_model_input,
+                'noisy_latents':
+                object_model_input,
+                'timesteps':
+                torch.zeros([object_model_input.shape[2]],
+                            dtype=torch.float32,
+                            device=self.device),
+                'grid_id':
+                get_mesh_id(object_model_input.shape[-3] // patch_size[0],
+                            object_model_input.shape[-2] // patch_size[1],
+                            object_model_input.shape[-1] // patch_size[2], 0,
+                            1, frame_st_id).to(self.device),
+                'text_emb':
+                self.prompt_embeds.to(self.dtype).clone(),
+                'visibility':
+                object_visibility,
+                'confidence':
+                object_confidence,
+                'frame_ids':
+                torch.arange(frame_st_id, frame_st_id + object_model_input.shape[2], device=self.device),
+            }
+
         if action_model_input is not None:
             input_dict['action_res_lst'] = {
                 'noisy_latents':
@@ -352,6 +477,38 @@ class VA_Server:
             input_dict['action_res_lst']['noisy_latents'][:, ~self.
                                                           action_mask] *= 0
         return input_dict
+
+    def _encode_object_obs(self, obs):
+        object_rgb = obs.get('object_rgb_high', None)
+        if object_rgb is None:
+            return None, None, None
+        if isinstance(object_rgb, list):
+            frames = [np.asarray(frame) for frame in object_rgb]
+        else:
+            frames = [np.asarray(frame) for frame in object_rgb]
+        video = torch.from_numpy(np.stack(frames)).float().permute(3, 0, 1, 2)
+        video = F.interpolate(video,
+                              size=(self.height, self.width),
+                              mode='bilinear',
+                              align_corners=False).unsqueeze(0)
+        video = video / 255.0 * 2.0 - 1.0
+        mu_norm = self._encode_video_with_vae(video)
+        num_latent_frames = mu_norm.shape[2]
+        visibility = obs.get('object_visibility', torch.ones(len(frames)))
+        confidence = obs.get('object_confidence', torch.ones(len(frames)))
+        visibility = self._align_object_signal_to_latent_frames(
+            visibility,
+            num_raw_frames=len(frames),
+            num_latent_frames=num_latent_frames,
+            device=self.device,
+        )
+        confidence = self._align_object_signal_to_latent_frames(
+            confidence,
+            num_raw_frames=len(frames),
+            num_latent_frames=num_latent_frames,
+            device=self.device,
+        )
+        return mu_norm, visibility, confidence
 
     def _encode_obs(self, obs):
         images = obs['obs']
@@ -382,27 +539,28 @@ class VA_Server:
             videos_high = videos[0] / 255.0 * 2.0 - 1.0
             videos_left_and_right = torch.cat(videos[1:],
                                               dim=0) / 255.0 * 2.0 - 1.0
-            vae_device = next(self.streaming_vae.vae.parameters()).device
-            enc_out_high = self.streaming_vae.encode_chunk(
-                videos_high.to(vae_device).to(self.dtype))
-            enc_out_left_and_right = self.streaming_vae_half.encode_chunk(
-                videos_left_and_right.to(vae_device).to(self.dtype))
-            enc_out = torch.cat([
+            enc_out_high = self._encode_video_with_vae(videos_high)
+            vae_device = next(self.vae.parameters()).device
+            posterior = self.vae_half.encode(
+                videos_left_and_right.to(vae_device).to(self.dtype),
+                return_dict=False,
+            )[0]
+            mu_left_and_right = posterior.mode()
+            latents_mean = torch.tensor(self.vae_half.config.latents_mean).to(mu_left_and_right.device)
+            latents_std = torch.tensor(self.vae_half.config.latents_std).to(mu_left_and_right.device)
+            enc_out_left_and_right = self.normalize_latents(
+                mu_left_and_right,
+                latents_mean,
+                1.0 / latents_std,
+            ).to(self.device)
+            video_latent = torch.cat([
                 torch.cat(enc_out_left_and_right.split(1, dim=0), dim=-1),
                 enc_out_high
-            ],
-                                dim=-2)
+            ], dim=-2)
         else:
             videos = torch.cat(videos, dim=0) / 255.0 * 2.0 - 1.0
-            vae_device = next(self.streaming_vae.vae.parameters()).device
-            videos_chunk = videos.to(vae_device).to(self.dtype)
-            enc_out = self.streaming_vae.encode_chunk(videos_chunk)
-
-        mu, logvar = torch.chunk(enc_out, 2, dim=1)
-        latents_mean = torch.tensor(self.vae.config.latents_mean).to(mu.device)
-        latents_std = torch.tensor(self.vae.config.latents_std).to(mu.device)
-        mu_norm = self.normalize_latents(mu, latents_mean, 1.0 / latents_std)
-        video_latent = torch.cat(mu_norm.split(1, dim=0), dim=-1)
+            mu_norm = self._encode_video_with_vae(videos)
+            video_latent = torch.cat(mu_norm.split(1, dim=0), dim=-1)
         return video_latent.to(self.device)
 
     def _reset(self, prompt=None):
@@ -431,6 +589,7 @@ class VA_Server:
                                   self.latent_height * self.latent_width) // (
                                       patch_size[0] * patch_size[1] *
                                       patch_size[2])
+        object_token_per_chunk = self.job_config.frame_chunk_size * 80
         action_token_per_chunk = self.job_config.frame_chunk_size * self.action_per_frame
         self.transformer.create_empty_cache(self.cache_name,
                                             self.job_config.attn_window,
@@ -438,7 +597,8 @@ class VA_Server:
                                             action_token_per_chunk,
                                             dtype=self.dtype,
                                             device=self.device,
-                                            batch_size = 2 if self.use_cfg else 1
+                                            batch_size = 2 if self.use_cfg else 1,
+                                            object_token_per_chunk=object_token_per_chunk,
                                             )
 
         self.action_mask = torch.zeros([self.job_config.action_dim]).bool()
@@ -524,10 +684,10 @@ class VA_Server:
                 input_dict = self._prepare_latent_input(
                     latents,
                     None,
-                    t,
-                    t,
-                    latent_cond,
-                    None,
+                    latent_t=t,
+                    action_t=t,
+                    latent_cond=latent_cond,
+                    action_cond=None,
                     frame_st_id=frame_st_id)
 
                 video_noise_pred = self.transformer(
@@ -554,21 +714,18 @@ class VA_Server:
 
             for i, t in enumerate(tqdm(action_timesteps)):
                 last_step = i == len(action_timesteps) - 1
-                action_cond = torch.zeros(
-                    [
-                        1, self.job_config.action_dim, 1,
-                        self.action_per_frame, 1
-                    ],
+                action_cond = self._get_initial_action_cond(obs).to(
                     device=self.device,
-                    dtype=self.dtype) if frame_st_id == 0 else None
+                    dtype=self.dtype,
+                ) if frame_st_id == 0 else None
 
                 input_dict = self._prepare_latent_input(
                     None,
                     actions,
-                    t,
-                    t,
-                    None,
-                    action_cond,
+                    latent_t=t,
+                    action_t=t,
+                    latent_cond=None,
+                    action_cond=action_cond,
                     frame_st_id=frame_st_id)
                 action_noise_pred = self.transformer(
                     self._repeat_input_for_cfg(input_dict['action_res_lst']),
@@ -605,18 +762,23 @@ class VA_Server:
         self.transformer.clear_pred_cache(self.cache_name)
         save_async(obs['obs'], os.path.join(self.exp_save_root, f'obs_data_{self.frame_st_id}.pt'))
         latent_model_input = self._encode_obs(obs)
+        object_model_input, object_visibility, object_confidence = self._encode_object_obs(obs)
         if self.frame_st_id == 0:
             latent_model_input = torch.cat(
                 [self.init_latent, latent_model_input],
                 dim=2) if latent_model_input is not None else self.init_latent
 
         action_model_input = self.preprocess_action(obs['state'])
-        action_model_input = action_model_input.to(latent_model_input)
+        ref_tensor = latent_model_input if latent_model_input is not None else object_model_input
+        action_model_input = action_model_input.to(ref_tensor)
         logger.info(
             f"get KV cache obs: {latent_model_input.shape} {action_model_input.shape}"
         )
         input_dict = self._prepare_latent_input(latent_model_input,
                                                 action_model_input,
+                                                object_model_input=object_model_input,
+                                                object_visibility=object_visibility,
+                                                object_confidence=object_confidence,
                                                 frame_st_id=self.frame_st_id)
 
         with (
@@ -626,6 +788,11 @@ class VA_Server:
                              update_cache=2,
                              cache_name=self.cache_name,
                              action_mode=False)
+            if 'object_res_lst' in input_dict:
+                self.transformer(self._repeat_input_for_cfg(input_dict['object_res_lst']),
+                                 update_cache=2,
+                                 cache_name=self.cache_name,
+                                 object_mode=True)
 
             self.transformer(self._repeat_input_for_cfg(input_dict['action_res_lst']),
                              update_cache=2,
@@ -654,7 +821,12 @@ class VA_Server:
             action, _ = self._infer(obs, frame_st_id=self.frame_st_id)
             return dict(action=action)
     
+    @torch.no_grad()
     def decode_one_video(self, latents, output_type):
+        if self.enable_offload:
+            self.vae = self.vae.to(latents.device).to(self.dtype)
+        if not hasattr(self, "video_processor"):
+            self.video_processor = VideoProcessor(vae_scale_factor=1)
         latents = latents.to(self.vae.dtype)
         latents_mean = (
             torch.tensor(self.vae.config.latents_mean)
@@ -666,6 +838,7 @@ class VA_Server:
         )
         latents = latents / latents_std + latents_mean
         video = self.vae.decode(latents, return_dict=False)[0]
+        video = video.detach()
         video = self.video_processor.postprocess_video(video, output_type=output_type)
         return video
     
