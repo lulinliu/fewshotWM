@@ -30,6 +30,7 @@ def parse_args():
     parser.add_argument("--fps", type=int, default=None)
     parser.add_argument("--worker-index", type=int, default=0)
     parser.add_argument("--num-workers", type=int, default=1)
+    parser.add_argument("--state-source", type=str, choices=("predicted", "gt"), default="predicted")
     return parser.parse_args()
 
 
@@ -76,6 +77,7 @@ def main():
             job=job,
             save_root=episode_save_root,
             fps=config.fps,
+            state_source=args.state_source,
         )
         rows.append(row)
         logger.info(f"Generated conditioned i2av for {job.shard}/episode_{job.episode_index:06d}")
@@ -88,6 +90,7 @@ def main():
         "num_jobs": len(rows),
         "num_ok": sum(1 for row in rows if row["status"] == "ok"),
         "num_error": sum(1 for row in rows if row["status"] != "ok"),
+        "state_source": args.state_source,
     }
     (save_root / "summary.json").write_text(json.dumps(summary, indent=2) + "\n")
     with (save_root / "results.jsonl").open("w") as f:

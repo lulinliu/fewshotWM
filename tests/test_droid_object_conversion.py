@@ -110,19 +110,23 @@ def test_builds_segmented_object_rgb_and_visibility_confidence() -> None:
     assert 0.0 < confidence <= 1.0
 
 
-def test_maps_single_arm_droid_actions_into_7d_format() -> None:
+def test_maps_single_arm_droid_actions_into_30d_lingbot_layout() -> None:
     cartesian = np.array([[1, 2, 3, 4, 5, 6, 7]], dtype=np.float32)
     joints = np.array([[10, 11, 12, 13, 14, 15, 16]], dtype=np.float32)
     gripper = np.array([[0.25]], dtype=np.float32)
 
     action, mask = map_droid_single_arm_actions(cartesian, joints, gripper, arm="left")
 
-    assert action.shape == (1, 7)
-    assert mask.shape == (1, 7)
+    assert action.shape == (1, 30)
+    assert mask.shape == (1, 30)
     np.testing.assert_array_equal(action[0, :6], cartesian[0, :6])
-    assert action[0, 6] == gripper[0, 0]
-    assert np.all(mask[0, :6])
-    assert mask[0, 6]
+    np.testing.assert_array_equal(action[0, 14:21], joints[0, :7])
+    assert action[0, 28] == gripper[0, 0]
+    np.testing.assert_array_equal(
+        np.flatnonzero(mask[0]),
+        np.array([0, 1, 2, 3, 4, 5, 14, 15, 16, 17, 18, 19, 20, 28]),
+    )
+    assert np.count_nonzero(action[0]) == 14
 
 
 def test_select_episode_records_for_shard_uses_strided_partition() -> None:

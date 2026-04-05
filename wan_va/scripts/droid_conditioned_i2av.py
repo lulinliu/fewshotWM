@@ -23,6 +23,7 @@ class EpisodeJob:
     object_rgb_path: Path
     object_meta: dict
     data_path: Path | None = None
+    arm_rgb_path: Path | None = None
 
 
 def shard_episode_jobs(jobs: list[EpisodeJob], num_workers: int, worker_index: int) -> list[EpisodeJob]:
@@ -65,13 +66,20 @@ def slice_object_condition_range(object_meta: dict, start: int, end: int) -> tup
     return visibility, confidence
 
 
-def build_kv_windows(num_frames: int, raw_window: int = 4) -> list[tuple[int, int]]:
+def build_kv_windows(
+    num_frames: int,
+    raw_window: int = 4,
+    first_raw_window: int | None = None,
+) -> list[tuple[int, int]]:
     windows: list[tuple[int, int]] = []
     start = 1
+    first_window = first_raw_window if first_raw_window is not None else raw_window
+    current_window = max(int(first_window), 1)
     while start < num_frames:
-        end = min(start + raw_window, num_frames)
+        end = min(start + current_window, num_frames)
         windows.append((start, end))
-        start += raw_window
+        start = end
+        current_window = raw_window
     return windows
 
 
@@ -119,6 +127,29 @@ def estimate_target_latent_frames(num_raw_frames: int, raw_to_latent_stride: int
     return int(np.ceil(num_raw_frames / raw_to_latent_stride))
 
 
+def select_state_for_cache(
+    *,
+    state_source: str,
+    predicted_actions: np.ndarray,
+    gt_actions: np.ndarray | None,
+    latent_start: int,
+    frame_chunk_size: int,
+    action_per_frame: int,
+) -> np.ndarray:
+    if state_source == "predicted":
+        return predicted_actions
+    if state_source == "gt":
+        if gt_actions is None:
+            raise ValueError("state_source='gt' requires ground-truth actions")
+        return get_gt_state_chunk(
+            gt_actions,
+            latent_start=latent_start,
+            frame_chunk_size=frame_chunk_size,
+            action_per_frame=action_per_frame,
+        )
+    raise ValueError(f"Unsupported state_source: {state_source}")
+
+
 def merge_chunk_predictions(chunks: list[dict]) -> tuple[np.ndarray, torch.Tensor]:
     merged_actions: list[np.ndarray] = []
     merged_latents: list[torch.Tensor] = []
@@ -162,6 +193,11 @@ def load_sample_episode_jobs(sample_root: Path) -> list[EpisodeJob]:
                     cam_high_path=videos_root / "observation.images.cam_high" / f"episode_{ep_idx:06d}.mp4",
                     cam_wrist_path=videos_root / "observation.images.cam_wrist" / f"episode_{ep_idx:06d}.mp4",
                     object_rgb_path=videos_root / "observation.images.object_rgb_high" / f"episode_{ep_idx:06d}.mp4",
+                    arm_rgb_path=(
+                        videos_root / "observation.images.arm_rgb_high" / f"episode_{ep_idx:06d}.mp4"
+                        if (videos_root / "observation.images.arm_rgb_high" / f"episode_{ep_idx:06d}.mp4").exists()
+                        else None
+                    ),
                     data_path=shard_dir / "data" / "chunk-000" / f"episode_{ep_idx:06d}.parquet",
                     object_meta=object_meta.get(ep_idx, {}),
                 )
@@ -175,6 +211,7 @@ def run_conditioned_episode(
     job: EpisodeJob,
     save_root: Path,
     fps: int = 10,
+    state_source: str = "predicted",
     read_video_fn: Callable[[Path], list[np.ndarray]] = read_video_frames,
     read_action_fn: Callable[[Path], np.ndarray] = read_episode_actions,
     save_video_fn: Callable[[np.ndarray, str | Path, int], None] = _save_video_artifacts,
@@ -184,8 +221,9 @@ def run_conditioned_episode(
     cam_high = read_video_fn(job.cam_high_path)
     cam_wrist = read_video_fn(job.cam_wrist_path)
     object_rgb = read_video_fn(job.object_rgb_path)
+    arm_rgb = read_video_fn(job.arm_rgb_path) if job.arm_rgb_path is not None else None
     gt_actions = None
-    if job.data_path is not None:
+    if state_source == "gt" and job.data_path is not None:
         gt_actions = read_action_fn(job.data_path)
     if not cam_high or not cam_wrist or not object_rgb:
         raise RuntimeError(f"empty decoded video stream for {job.shard}/episode_{job.episode_index:06d}")
@@ -217,7 +255,12 @@ def run_conditioned_episode(
     frame_chunk_size = int(getattr(model.job_config, "frame_chunk_size", latents1.shape[2]))
     action_per_frame = int(getattr(model, "action_per_frame", getattr(model.job_config, "action_per_frame", 4)))
     raw_window = frame_chunk_size * action_per_frame
-    kv_windows = build_kv_windows(min(len(cam_high), len(cam_wrist), len(object_rgb)), raw_window=raw_window)
+    first_raw_window = max((frame_chunk_size - 1) * action_per_frame, 1)
+    kv_windows = build_kv_windows(
+        min(len(cam_high), len(cam_wrist), len(object_rgb)),
+        raw_window=raw_window,
+        first_raw_window=first_raw_window,
+    )
     if kv_windows:
         kv_start, kv_end = kv_windows[0]
         kv_obs = [
@@ -228,16 +271,15 @@ def run_conditioned_episode(
             for i in range(kv_start, kv_end)
         ]
         kv_obj = [object_rgb[i] for i in range(kv_start, kv_end)]
+        kv_arm = [arm_rgb[i] for i in range(kv_start, kv_end)] if arm_rgb is not None else None
         visibility, confidence = slice_object_condition_window(job.object_meta, kv_end)
-        state_for_cache = (
-            get_gt_state_chunk(
-                gt_actions,
-                latent_start=pred_chunks[-1]["start"],
-                frame_chunk_size=frame_chunk_size,
-                action_per_frame=action_per_frame,
-            )
-            if gt_actions is not None
-            else action1
+        state_for_cache = select_state_for_cache(
+            state_source=state_source,
+            predicted_actions=action1,
+            gt_actions=gt_actions,
+            latent_start=pred_chunks[-1]["start"],
+            frame_chunk_size=frame_chunk_size,
+            action_per_frame=action_per_frame,
         )
         model._compute_kv_cache(
             {
@@ -246,6 +288,7 @@ def run_conditioned_episode(
                 "object_rgb_high": kv_obj,
                 "object_visibility": visibility,
                 "object_confidence": confidence,
+                "arm_rgb_high": kv_arm,
             }
         )
         action3, latents3 = model._infer({"obs": kv_obs, "prompt": job.prompt}, frame_st_id=model.frame_st_id)
@@ -271,16 +314,15 @@ def run_conditioned_episode(
                 for i in range(kv_start, kv_end)
             ]
             kv_obj = [object_rgb[i] for i in range(kv_start, kv_end)]
+            kv_arm = [arm_rgb[i] for i in range(kv_start, kv_end)] if arm_rgb is not None else None
             visibility, confidence = slice_object_condition_range(job.object_meta, kv_start, kv_end)
-            state_for_cache = (
-                get_gt_state_chunk(
-                    gt_actions,
-                    latent_start=pred_chunks[-1]["start"],
-                    frame_chunk_size=frame_chunk_size,
-                    action_per_frame=action_per_frame,
-                )
-                if gt_actions is not None
-                else pred_chunks[-1]["actions"]
+            state_for_cache = select_state_for_cache(
+                state_source=state_source,
+                predicted_actions=pred_chunks[-1]["actions"],
+                gt_actions=gt_actions,
+                latent_start=pred_chunks[-1]["start"],
+                frame_chunk_size=frame_chunk_size,
+                action_per_frame=action_per_frame,
             )
             model._compute_kv_cache(
                 {
@@ -289,6 +331,7 @@ def run_conditioned_episode(
                     "object_rgb_high": kv_obj,
                     "object_visibility": visibility,
                     "object_confidence": confidence,
+                    "arm_rgb_high": kv_arm,
                 }
             )
             next_action, next_latents = model._infer(

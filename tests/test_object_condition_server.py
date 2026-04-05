@@ -16,7 +16,7 @@ class _DummyCacheModule:
     def clear_cache(self, cache_name):
         self.calls.append(("clear_cache", cache_name))
 
-    def create_empty_cache(self, cache_name, attn_window, latent_token_per_chunk, action_token_per_chunk, device, dtype, batch_size, object_token_per_chunk=0):
+    def create_empty_cache(self, cache_name, attn_window, latent_token_per_chunk, action_token_per_chunk, device, dtype, batch_size, object_token_per_chunk=0, arm_token_per_chunk=0):
         self.calls.append(
             (
                 "create_empty_cache",
@@ -25,6 +25,7 @@ class _DummyCacheModule:
                 latent_token_per_chunk,
                 action_token_per_chunk,
                 object_token_per_chunk,
+                arm_token_per_chunk,
                 batch_size,
             )
         )
@@ -178,6 +179,7 @@ def test_compute_kv_cache_accounts_for_object_tokens() -> None:
 
     create_call = [call for call in server.transformer.calls if call[0] == "create_empty_cache"][0]
     assert create_call[5] == server.job_config.frame_chunk_size * 80
+    assert create_call[6] == server.job_config.frame_chunk_size * 80
 
 
 def test_inference_does_not_invent_future_object_tokens() -> None:

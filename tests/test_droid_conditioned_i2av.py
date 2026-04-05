@@ -42,7 +42,10 @@ class _DummyModel:
     def _compute_kv_cache(self, obs):
         self.compute_obs = obs
         self.compute_calls.append(obs)
-        self.frame_st_id += 4
+        latent_frames = int(np.ceil(len(obs["obs"]) / 4))
+        if self.frame_st_id == 0:
+            latent_frames += 1
+        self.frame_st_id += latent_frames
 
     def decode_one_video(self, latents, output_type):
         assert output_type == "np"
@@ -86,7 +89,11 @@ def test_slice_object_condition_range_keeps_requested_raw_frames() -> None:
 
 
 def test_build_kv_windows_covers_episode_after_first_frame() -> None:
-    assert build_kv_windows(num_frames=40, raw_window=16) == [(1, 17), (17, 33), (33, 40)]
+    assert build_kv_windows(num_frames=40, raw_window=16, first_raw_window=12) == [
+        (1, 13),
+        (13, 29),
+        (29, 40),
+    ]
 
 
 def test_project_droid_actions_to_7d_uses_legacy_gripper_column() -> None:
@@ -192,27 +199,29 @@ def test_run_conditioned_episode_saves_video_and_actions(tmp_path: Path) -> None
         save_root.mkdir(parents=True, exist_ok=True)
         (save_root / "demo.mp4").write_bytes(b"fake-mp4")
 
-    gt_actions = np.zeros((40, 30), dtype=np.float32)
-    gt_actions[:, :6] = np.arange(40 * 6, dtype=np.float32).reshape(40, 6)
-    gt_actions[:, 28] = np.linspace(0.0, 1.0, 40, dtype=np.float32)
-
     result = run_conditioned_episode(
         model,
         job,
         tmp_path,
         fps=12,
         read_video_fn=_fake_read_video,
-        read_action_fn=lambda _path: gt_actions,
         save_video_fn=_fake_save_video,
     )
 
     assert model.reset_prompt == "test prompt"
     assert model.compute_obs is not None
     first_compute_obs = model.compute_calls[0]
-    assert np.allclose(first_compute_obs["object_visibility"], np.asarray([0.99 - 0.01 * i for i in range(16)], dtype=np.float32))
-    assert np.allclose(first_compute_obs["object_confidence"], np.asarray([0.49 - 0.01 * i for i in range(16)], dtype=np.float32))
-    expected_state = get_gt_state_chunk(gt_actions, latent_start=0, frame_chunk_size=4, action_per_frame=4)
-    assert np.allclose(first_compute_obs["state"], expected_state)
+    assert len(first_compute_obs["obs"]) == 12
+    assert np.allclose(
+        first_compute_obs["object_visibility"],
+        np.asarray([0.99 - 0.01 * i for i in range(12)], dtype=np.float32),
+    )
+    assert np.allclose(
+        first_compute_obs["object_confidence"],
+        np.asarray([0.49 - 0.01 * i for i in range(12)], dtype=np.float32),
+    )
+    assert np.allclose(first_compute_obs["state"], np.load(tmp_path / "action1.npy"))
+    assert model.infer_calls[1][1] == 4
     assert (tmp_path / "demo.mp4").exists()
     assert (tmp_path / "action1.npy").exists()
     assert (tmp_path / "action3.npy").exists()
@@ -221,6 +230,62 @@ def test_run_conditioned_episode_saves_video_and_actions(tmp_path: Path) -> None
     assert result["action1_shape"] == [7, 4, 16]
     assert result["action3_shape"] == [7, 4, 16]
     assert result["actions_all_shape"] == [7, 10, 16]
+
+
+def test_run_conditioned_episode_keeps_arm_stream_in_all_kv_windows(tmp_path: Path) -> None:
+    class _LongEpisodeModel(_DummyModel):
+        def decode_one_video(self, latents, output_type):
+            assert output_type == "np"
+            return [np.zeros((latents.shape[2], 16, 16, 3), dtype=np.uint8)]
+
+    model = _LongEpisodeModel()
+    model.job_config = type("Cfg", (), {"frame_chunk_size": 4, "action_per_frame": 4})()
+    model.action_per_frame = 4
+    frames = [np.zeros((16, 16, 3), dtype=np.uint8) for _ in range(80)]
+    arm_frames = [np.full((16, 16, 3), fill_value=i, dtype=np.uint8) for i in range(80)]
+    job = EpisodeJob(
+        shard="shard-000",
+        episode_index=1,
+        prompt="arm prompt",
+        length=80,
+        cam_high_path=Path("unused_cam_high.mp4"),
+        cam_wrist_path=Path("unused_cam_wrist.mp4"),
+        object_rgb_path=Path("unused_object.mp4"),
+        arm_rgb_path=Path("unused_arm.mp4"),
+        data_path=Path("unused_episode.parquet"),
+            object_meta={
+                "visibility": [1.0 for _ in range(80)],
+                "confidence": [0.5 for _ in range(80)],
+            },
+        )
+
+    def _fake_read_video(path: Path):
+        if path == job.arm_rgb_path:
+            return list(arm_frames)
+        return list(frames)
+
+    def _fake_save_video(video_frames, save_root, fps=10):
+        save_root = Path(save_root)
+        save_root.mkdir(parents=True, exist_ok=True)
+        (save_root / "demo.mp4").write_bytes(b"fake-mp4")
+
+    gt_actions = np.zeros((80, 30), dtype=np.float32)
+
+    run_conditioned_episode(
+        model,
+        job,
+        tmp_path,
+        fps=5,
+        read_video_fn=_fake_read_video,
+        read_action_fn=lambda _path: gt_actions,
+        save_video_fn=_fake_save_video,
+    )
+
+    assert len(model.compute_calls) >= 3
+    for idx, compute_obs in enumerate(model.compute_calls):
+        assert "arm_rgb_high" in compute_obs, f"missing arm stream in KV window {idx}"
+        assert compute_obs["arm_rgb_high"] is not None
+        assert len(compute_obs["arm_rgb_high"]) > 0
 
 
 def test_decode_one_video_moves_offloaded_vae_to_latent_device() -> None:

@@ -152,6 +152,34 @@ def _compose_pose_and_gripper(
     return action, mask
 
 
+def _compose_lingbot_30d_single_arm(
+    cartesian: np.ndarray,
+    joints: np.ndarray,
+    gripper: np.ndarray,
+) -> tuple[np.ndarray, np.ndarray]:
+    cartesian = np.asarray(cartesian, dtype=np.float32)
+    joints = np.asarray(joints, dtype=np.float32)
+    gripper = np.asarray(gripper, dtype=np.float32).reshape(-1)
+
+    num_frames = cartesian.shape[0]
+    out = np.zeros((num_frames, 30), dtype=np.float32)
+    mask = np.zeros((num_frames, 30), dtype=bool)
+
+    pose_dim = min(cartesian.shape[1], 6)
+    joint_dim = min(joints.shape[1], 7) if joints.ndim == 2 else 0
+
+    out[:, :pose_dim] = cartesian[:, :pose_dim]
+    mask[:, :pose_dim] = True
+
+    if joint_dim > 0:
+        out[:, 14 : 14 + joint_dim] = joints[:, :joint_dim]
+        mask[:, 14 : 14 + joint_dim] = True
+
+    out[:, 28] = gripper
+    mask[:, 28] = True
+    return out, mask
+
+
 def map_droid_single_arm_actions(
     cartesian: np.ndarray,
     joints: np.ndarray,
@@ -160,8 +188,7 @@ def map_droid_single_arm_actions(
 ) -> tuple[np.ndarray, np.ndarray]:
     if arm not in {"left", "right"}:
         raise ValueError(f"Unsupported arm: {arm}")
-    del joints  # DROID actions now use pose(6) + gripper(1) only.
-    return _compose_pose_and_gripper(cartesian, gripper)
+    return _compose_lingbot_30d_single_arm(cartesian, joints, gripper)
 
 
 def map_droid_single_arm_state(
@@ -170,6 +197,5 @@ def map_droid_single_arm_state(
     gripper: np.ndarray,
     arm: str = "left",
 ) -> np.ndarray:
-    del joints  # DROID states now use pose(6) + gripper(1) only.
-    state, _ = map_droid_single_arm_actions(cartesian, np.empty((len(cartesian), 0)), gripper, arm=arm)
+    state, _ = map_droid_single_arm_actions(cartesian, joints, gripper, arm=arm)
     return state
