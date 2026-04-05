@@ -187,6 +187,10 @@ def _build_object_frame_metadata(start_frame: int, latent_num_frames: int) -> tu
     return frame_ids, source_frame_ids
 
 
+def _build_arm_frame_metadata(start_frame: int, latent_num_frames: int) -> tuple[list[int], list[int]]:
+    return _build_object_frame_metadata(start_frame=start_frame, latent_num_frames=latent_num_frames)
+
+
 def _encode_segment(
     vae,
     latents_mean: torch.Tensor,
@@ -274,6 +278,13 @@ def extract_latents(
                     latent_num_frames=payload["latent_num_frames"],
                 )
                 payload["frame_ids"] = object_frame_ids
+                payload["source_frame_ids"] = source_frame_ids
+            elif video_key == "observation.images.arm_rgb_high":
+                arm_frame_ids, source_frame_ids = _build_arm_frame_metadata(
+                    start_frame=job["start_frame"],
+                    latent_num_frames=payload["latent_num_frames"],
+                )
+                payload["frame_ids"] = arm_frame_ids
                 payload["source_frame_ids"] = source_frame_ids
             out_path = _segment_output_path(
                 dataset_root=dataset_root,

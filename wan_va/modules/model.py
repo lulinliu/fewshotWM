@@ -626,6 +626,10 @@ class WanTransformer3DModel(ModelMixin, ConfigMixin):
             in_channels * patch_size[0] * patch_size[1] * patch_size[2] + 2,
             inner_dim,
         )
+        self.arm_patch_embedding_mlp = nn.Linear(
+            in_channels * patch_size[0] * patch_size[1] * patch_size[2],
+            inner_dim,
+        )
         self.action_embedder = nn.Linear(action_dim, inner_dim)
         self.condition_embedder = WanTimeTextImageEmbedding(
             dim=inner_dim,
@@ -663,10 +667,12 @@ class WanTransformer3DModel(ModelMixin, ConfigMixin):
     def create_empty_cache(self, cache_name, attn_window,
                            latent_token_per_chunk, action_token_per_chunk,
                            device, dtype, batch_size,
-                           object_token_per_chunk=0):
+                           object_token_per_chunk=0,
+                           arm_token_per_chunk=0):
         total_tolen = (attn_window // 2) * latent_token_per_chunk + (
             attn_window // 2) * action_token_per_chunk + (
-            attn_window // 2) * object_token_per_chunk
+            attn_window // 2) * object_token_per_chunk + (
+            attn_window // 2) * arm_token_per_chunk
         for block in self.blocks:
             block.attn1.init_kv_cache(cache_name, total_tolen,
                                       self.num_attention_heads,
@@ -697,6 +703,16 @@ class WanTransformer3DModel(ModelMixin, ConfigMixin):
             confidence = torch.repeat_interleave(latents["confidence"], token_per_frame, dim=1)[..., None]
             hidden_states = torch.cat([hidden_states, visibility.to(hidden_states), confidence.to(hidden_states)], dim=-1)
             hidden_states = self.object_patch_embedding_mlp(hidden_states)
+        elif input_type == 'arm':
+            arm_latents = latents["latents"]
+            hidden_states = rearrange(
+                arm_latents,
+                'b c (f p1) (h p2) (w p3) -> b (f h w) (c p1 p2 p3)',
+                p1=self.patch_size[0],
+                p2=self.patch_size[1],
+                p3=self.patch_size[2],
+            )
+            hidden_states = self.arm_patch_embedding_mlp(hidden_states)
         elif input_type == 'action':
             hidden_states = rearrange(latents, 'b c f h w -> b (f h w) c')
             hidden_states = self.action_embedder(hidden_states)
@@ -736,56 +752,83 @@ class WanTransformer3DModel(ModelMixin, ConfigMixin):
         grid_id = torch.stack([ff, hh, ww, tt], dim=0).flatten(1)
         return grid_id[None].repeat(batch_size, 1, 1)
 
-    def _build_sequence_metadata(self, latent_dict, object_dict, action_dict, chunk_size):
+    def _build_arm_grid_id(self, arm_dict):
+        latents = arm_dict["latents"]
+        batch_size, _, num_frames, height, width = latents.shape
+        h_tokens = height // self.patch_size[1]
+        w_tokens = width // self.patch_size[2]
+        frame_ids = arm_dict.get("frame_ids")
+        if frame_ids is None:
+            frame_tensor = torch.arange(num_frames, device=latents.device, dtype=torch.float32)
+        else:
+            frame_tensor = torch.as_tensor(frame_ids, device=latents.device, dtype=torch.float32)
+        h_tensor = torch.arange(h_tokens, device=latents.device, dtype=torch.float32)
+        w_tensor = torch.arange(w_tokens, device=latents.device, dtype=torch.float32)
+        ff, hh, ww = torch.meshgrid(frame_tensor, h_tensor, w_tensor, indexing='ij')
+        tt = torch.zeros_like(ff)
+        grid_id = torch.stack([ff, hh, ww, tt], dim=0).flatten(1)
+        return grid_id[None].repeat(batch_size, 1, 1)
+
+    def _build_sequence_metadata(self, latent_dict, object_dict, action_dict, chunk_size, arm_dict=None):
         batch_size = latent_dict["noisy_latents"].shape[0]
         latent_grid_id = latent_dict['grid_id']
         action_grid_id = action_dict['grid_id']
         object_grid_id = self._build_object_grid_id(object_dict)
+        arm_grid_id = self._build_arm_grid_id(arm_dict) if arm_dict is not None else None
 
         latent_tokens = latent_grid_id.shape[-1]
         object_tokens = object_grid_id.shape[-1]
+        arm_tokens = arm_grid_id.shape[-1] if arm_grid_id is not None else 0
         action_tokens = action_grid_id.shape[-1]
 
         latent_seq_id = torch.arange(batch_size, device=latent_grid_id.device)[:, None].expand(-1, latent_tokens).flatten()
         object_seq_id = torch.arange(batch_size, device=object_grid_id.device)[:, None].expand(-1, object_tokens).flatten()
+        if arm_grid_id is not None:
+            arm_seq_id = torch.arange(batch_size, device=arm_grid_id.device)[:, None].expand(-1, arm_tokens).flatten()
         action_seq_id = torch.arange(batch_size, device=action_grid_id.device)[:, None].expand(-1, action_tokens).flatten()
 
         latent_frame_id = (latent_grid_id[:, 0, :] // chunk_size * 2).flatten().long()
         object_frame_id = (object_grid_id[:, 0, :] // chunk_size * 2).flatten().long()
+        arm_frame_id = (arm_grid_id[:, 0, :] // chunk_size * 2).flatten().long() if arm_grid_id is not None else None
         action_frame_id = (action_grid_id[:, 0, :] // chunk_size * 2 + 1).flatten().long()
 
-        seq_ids = torch.cat(
-            [latent_seq_id, latent_seq_id, object_seq_id, action_seq_id, action_seq_id]
-        )
-        frame_ids = torch.cat(
-            [latent_frame_id, latent_frame_id, object_frame_id, action_frame_id, action_frame_id]
-        )
-        noise_ids = torch.cat(
-            [
-                torch.zeros_like(latent_frame_id),
-                torch.ones_like(latent_frame_id),
-                torch.ones_like(object_frame_id),
-                torch.zeros_like(action_frame_id),
-                torch.ones_like(action_frame_id),
-            ]
-        )
-        full_grid_id = torch.cat(
-            [
-                latent_grid_id.permute(1, 0, 2).flatten(1)[None],
-                latent_grid_id.permute(1, 0, 2).flatten(1)[None],
-                object_grid_id.permute(1, 0, 2).flatten(1)[None],
-                action_grid_id.permute(1, 0, 2).flatten(1)[None],
-                action_grid_id.permute(1, 0, 2).flatten(1)[None],
-            ],
-            dim=2,
-        )
+        seq_id_parts = [latent_seq_id, latent_seq_id, object_seq_id]
+        frame_id_parts = [latent_frame_id, latent_frame_id, object_frame_id]
+        noise_id_parts = [
+            torch.zeros_like(latent_frame_id),
+            torch.ones_like(latent_frame_id),
+            torch.ones_like(object_frame_id),
+        ]
+        full_grid_parts = [
+            latent_grid_id.permute(1, 0, 2).flatten(1)[None],
+            latent_grid_id.permute(1, 0, 2).flatten(1)[None],
+            object_grid_id.permute(1, 0, 2).flatten(1)[None],
+        ]
         split_list = [
             batch_size * latent_tokens,
             batch_size * latent_tokens,
             batch_size * object_tokens,
-            batch_size * action_tokens,
-            batch_size * action_tokens,
         ]
+        if arm_grid_id is not None:
+            seq_id_parts.append(arm_seq_id)
+            frame_id_parts.append(arm_frame_id)
+            noise_id_parts.append(torch.ones_like(arm_frame_id))
+            full_grid_parts.append(arm_grid_id.permute(1, 0, 2).flatten(1)[None])
+            split_list.append(batch_size * arm_tokens)
+
+        seq_id_parts.extend([action_seq_id, action_seq_id])
+        frame_id_parts.extend([action_frame_id, action_frame_id])
+        noise_id_parts.extend([torch.zeros_like(action_frame_id), torch.ones_like(action_frame_id)])
+        full_grid_parts.extend([
+            action_grid_id.permute(1, 0, 2).flatten(1)[None],
+            action_grid_id.permute(1, 0, 2).flatten(1)[None],
+        ])
+        split_list.extend([batch_size * action_tokens, batch_size * action_tokens])
+
+        seq_ids = torch.cat(seq_id_parts)
+        frame_ids = torch.cat(frame_id_parts)
+        noise_ids = torch.cat(noise_id_parts)
+        full_grid_id = torch.cat(full_grid_parts, dim=2)
         return dict(
             seq_ids=seq_ids,
             frame_ids=frame_ids,
@@ -798,6 +841,9 @@ class WanTransformer3DModel(ModelMixin, ConfigMixin):
         input_dict['latent_dict']['noisy_latents'] = input_dict['latent_dict']['noisy_latents'].to(torch.bfloat16)
         input_dict['latent_dict']['latent'] = input_dict['latent_dict']['latent'].to(torch.bfloat16)
         input_dict['object_dict']['latents'] = input_dict['object_dict']['latents'].to(torch.bfloat16)
+        arm_dict = input_dict.get('arm_dict')
+        if arm_dict is not None:
+            arm_dict['latents'] = arm_dict['latents'].to(torch.bfloat16)
         input_dict['action_dict']['noisy_latents'] = input_dict['action_dict']['noisy_latents'].to(torch.bfloat16)
         input_dict['action_dict']['latent'] = input_dict['action_dict']['latent'].to(torch.bfloat16)
 
@@ -808,6 +854,8 @@ class WanTransformer3DModel(ModelMixin, ConfigMixin):
 
         latent_hidden_states = self._input_embed(latent_dict['noisy_latents'], input_type='latent').flatten(0, 1)[None]
         object_hidden_states = self._input_embed(object_dict, input_type='object').flatten(0, 1)[None]
+        if arm_dict is not None:
+            arm_hidden_states = self._input_embed(arm_dict, input_type='arm').flatten(0, 1)[None]
         action_hidden_states = self._input_embed(action_dict['noisy_latents'], input_type='action').flatten(0, 1)[None]
         text_hidden_states = self._input_embed(latent_dict["text_emb"], input_type='text')
 
@@ -816,13 +864,17 @@ class WanTransformer3DModel(ModelMixin, ConfigMixin):
         condition_latent_hidden_states = self._input_embed(latent_dict['latent'], input_type='latent').flatten(0, 1)[None]
         condition_action_hidden_states = self._input_embed(action_dict['latent'], input_type='action').flatten(0, 1)[None]
 
-        hidden_states = torch.cat([latent_hidden_states, 
-                                   condition_latent_hidden_states,
-                                   object_hidden_states,
-                                   action_hidden_states, 
-                                   condition_action_hidden_states], dim=1)
+        hidden_state_parts = [
+            latent_hidden_states,
+            condition_latent_hidden_states,
+            object_hidden_states,
+        ]
+        if arm_dict is not None:
+            hidden_state_parts.append(arm_hidden_states)
+        hidden_state_parts.extend([action_hidden_states, condition_action_hidden_states])
+        hidden_states = torch.cat(hidden_state_parts, dim=1)
 
-        metadata = self._build_sequence_metadata(latent_dict, object_dict, action_dict, input_dict["chunk_size"])
+        metadata = self._build_sequence_metadata(latent_dict, object_dict, action_dict, input_dict["chunk_size"], arm_dict=arm_dict)
         full_grid_id = metadata["full_grid_id"]
 
         rotary_emb = self.rope(full_grid_id)[:, :, None] 
@@ -849,13 +901,32 @@ class WanTransformer3DModel(ModelMixin, ConfigMixin):
                         object_dict['latents'].shape[-1],
                         dtype=hidden_states.dtype,
                         action_mode=False)
+        if arm_dict is not None:
+            arm_time_steps = torch.zeros(
+                (1, arm_dict['latents'].shape[0] * arm_dict['latents'].shape[2]),
+                device=hidden_states.device,
+                dtype=latent_time_steps.dtype,
+            )
+            arm_temb, arm_timestep_proj = self._time_embed(
+                            arm_time_steps,
+                            arm_dict['latents'].shape[-2],
+                            arm_dict['latents'].shape[-1],
+                            dtype=hidden_states.dtype,
+                            action_mode=False)
         action_temb, action_timestep_proj = self._time_embed(action_time_steps,
                         action_dict['noisy_latents'].shape[-2], 
                         action_dict['noisy_latents'].shape[-1], 
                         dtype=hidden_states.dtype, 
                         action_mode=True)
-        temb = torch.cat([latent_temb, object_temb, action_temb], dim=1)
-        timestep_proj = torch.cat([latent_timestep_proj, object_timestep_proj, action_timestep_proj], dim=1)
+        temb_parts = [latent_temb, object_temb]
+        timestep_proj_parts = [latent_timestep_proj, object_timestep_proj]
+        if arm_dict is not None:
+            temb_parts.append(arm_temb)
+            timestep_proj_parts.append(arm_timestep_proj)
+        temb_parts.append(action_temb)
+        timestep_proj_parts.append(action_timestep_proj)
+        temb = torch.cat(temb_parts, dim=1)
+        timestep_proj = torch.cat(timestep_proj_parts, dim=1)
 
         total_length = hidden_states.shape[1]
         padded_length = (128 - total_length % 128) % 128
@@ -891,7 +962,13 @@ class WanTransformer3DModel(ModelMixin, ConfigMixin):
         hidden_states = (self.norm_out(hidden_states.float()) *
                                 (1. + scale) +
                                 shift).type_as(hidden_states)
-        latent_hidden_states, _, _, action_hidden_states, _, _ = torch.split(hidden_states, split_list, dim=1)
+        split_outputs = torch.split(hidden_states, split_list, dim=1)
+        if arm_dict is not None:
+            latent_hidden_states = split_outputs[0]
+            action_hidden_states = split_outputs[4]
+        else:
+            latent_hidden_states = split_outputs[0]
+            action_hidden_states = split_outputs[3]
         latent_hidden_states = self.proj_out(latent_hidden_states)
         latent_hidden_states = rearrange(latent_hidden_states,
                                              '1 (b l) (n c) -> b (l n) c',
@@ -910,6 +987,7 @@ class WanTransformer3DModel(ModelMixin, ConfigMixin):
         cache_name="pos",
         action_mode=False,
         object_mode=False,
+        arm_mode=False,
         train_mode=False,
     ):
         r"""
@@ -935,6 +1013,8 @@ class WanTransformer3DModel(ModelMixin, ConfigMixin):
             return self.forward_train(input_dict)
         if object_mode:
             latent_hidden_states = self._input_embed(input_dict, input_type='object')
+        elif arm_mode:
+            latent_hidden_states = self._input_embed(input_dict, input_type='arm')
         elif action_mode:  # action input emb
             latent_hidden_states = rearrange(input_dict['noisy_latents'],
                                              'b c f h w -> b (f h w) c')
@@ -957,7 +1037,7 @@ class WanTransformer3DModel(ModelMixin, ConfigMixin):
         pach_scale_h, pach_scale_w = (1, 1) if action_mode else (
             self.patch_size[1], self.patch_size[2])
 
-        latent_source = input_dict['noisy_latents'] if not object_mode else input_dict['latents']
+        latent_source = input_dict['noisy_latents'] if not (object_mode or arm_mode) else input_dict['latents']
         latent_time_steps = torch.repeat_interleave(
             input_dict['timesteps'],
             (latent_source.shape[-2] // pach_scale_h) *
@@ -983,7 +1063,7 @@ class WanTransformer3DModel(ModelMixin, ConfigMixin):
                                 (1. + scale) +
                                 shift).type_as(latent_hidden_states)
 
-        if object_mode:
+        if object_mode or arm_mode:
             return latent_hidden_states
         if action_mode:
             latent_hidden_states = self.action_proj_out(latent_hidden_states)

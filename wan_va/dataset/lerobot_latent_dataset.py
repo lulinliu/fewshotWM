@@ -149,6 +149,7 @@ class LatentLeRobotDataset(LeRobotDataset):
         self.cfg_prob = config.cfg_prob
         self.used_video_keys = config.obs_cam_keys
         self.object_video_key = getattr(config, "object_video_key", "observation.images.object_rgb_high")
+        self.arm_video_key = getattr(config, "arm_video_key", None)
         self.q01 = np.array(config.norm_stat['q01'], dtype='float')[None]
         self.q99 = np.array(config.norm_stat['q99'], dtype='float')[None]
         self._hf_torch_view = self.hf_dataset.with_format(
@@ -185,6 +186,9 @@ class LatentLeRobotDataset(LeRobotDataset):
         episode_chunk = self.meta.get_episode_chunk(episode_index)
         latent_path = Path(self.latent_path) / f"chunk-{episode_chunk:03d}"
         required_keys = list(self.used_video_keys) + [self.object_video_key]
+        arm_video_key = getattr(self, "arm_video_key", None)
+        if arm_video_key:
+            required_keys.append(arm_video_key)
         for key in required_keys:
             cur_path = latent_path / key
             latent_file = (
@@ -228,6 +232,15 @@ class LatentLeRobotDataset(LeRobotDataset):
     def _get_range_object_latent_data(self, start_frame, end_frame, episode_index):
         episode_chunk = self.meta.get_episode_chunk(episode_index)
         latent_path = Path(self.latent_path) / f"chunk-{episode_chunk:03d}" / self.object_video_key
+        latent_file = latent_path / f"episode_{episode_index:06d}_{start_frame}_{end_frame}.pth"
+        assert os.path.exists(latent_file)
+        return torch.load(latent_file, weights_only=False)
+
+    def _get_range_arm_latent_data(self, start_frame, end_frame, episode_index):
+        if not self.arm_video_key:
+            return None
+        episode_chunk = self.meta.get_episode_chunk(episode_index)
+        latent_path = Path(self.latent_path) / f"chunk-{episode_chunk:03d}" / self.arm_video_key
         latent_file = latent_path / f"episode_{episode_index:06d}_{start_frame}_{end_frame}.pth"
         assert os.path.exists(latent_file)
         return torch.load(latent_file, weights_only=False)
@@ -281,6 +294,23 @@ class LatentLeRobotDataset(LeRobotDataset):
             visibility=object_data["visibility"],
             confidence=object_data["confidence"],
             frame_ids=object_data["frame_ids"],
+        )
+
+    def _build_arm_condition_dict(self, arm_data):
+        latent = arm_data["latent"]
+        latent_num_frames = arm_data["latent_num_frames"]
+        latent_height = arm_data["latent_height"]
+        latent_width = arm_data["latent_width"]
+        latent = rearrange(
+            latent,
+            "(f h w) c -> c f h w",
+            f=latent_num_frames,
+            h=latent_height,
+            w=latent_width,
+        )
+        return dict(
+            latents=latent,
+            frame_ids=arm_data["frame_ids"],
         )
     
     def _action_post_process(self, local_start_frame, local_end_frame, latent_frame_ids, action):
@@ -339,6 +369,7 @@ class LatentLeRobotDataset(LeRobotDataset):
 
         ori_data_dict = self._get_range_latent_data(start_frame, end_frame, episode_index)
         object_data_dict = self._get_range_object_latent_data(start_frame, end_frame, episode_index)
+        arm_data_dict = self._get_range_arm_latent_data(start_frame, end_frame, episode_index)
 
         latent_frame_ids = ori_data_dict[f"{self.used_video_keys[0]}.frame_ids"]
         start_frame = self._get_global_idx(episode_index, start_frame)
@@ -352,6 +383,8 @@ class LatentLeRobotDataset(LeRobotDataset):
 
         out_dict['latents'] = out_dict['latents'].permute(3, 0, 1, 2)
         out_dict["object_dict"] = self._build_object_condition_dict(object_data_dict)
+        if arm_data_dict is not None:
+            out_dict["arm_dict"] = self._build_arm_condition_dict(arm_data_dict)
         return out_dict
 
     def __len__(self):

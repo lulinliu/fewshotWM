@@ -22,6 +22,7 @@ echo "JID $SLURM_JOB_ID on queue $SLURM_JOB_PARTITION"
 
 export ROOT_DIR="/scratch/project/prj-02-phai-lab/lulin/fewshotWM/.worktrees/droid-object-condition"
 PYTHON_BIN="/scratch/project/prj-02-phai-lab/lulin/post/bin/python"
+export CONFIG_NAME="${CONFIG_NAME:-droid_train}"
 
 export DATASET_PARENT="${DATASET_PARENT:-/scratch/project/prj-02-phai-lab/lulin/droid_object_1k_lerobot_shards_v1}"
 export EMPTY_EMB="${EMPTY_EMB:-/scratch/project/prj-02-phai-lab/lulin/droid_object_1k_lerobot_shards_v1/shard-000/empty_emb.pt}"
@@ -57,11 +58,12 @@ sys.path.insert(0, os.environ["ROOT_DIR"])
 from wan_va.configs import VA_CONFIGS
 from wan_va.train import init_logger, run
 
-config = VA_CONFIGS["droid_train"]
+config_name = os.environ["CONFIG_NAME"]
+config = VA_CONFIGS[config_name]
 config.save_interval = int(os.environ["SAVE_INTERVAL"])
 
 args = SimpleNamespace(
-    config_name="droid_train",
+    config_name=config_name,
     save_root=os.environ["SAVE_ROOT"],
     dataset_path=os.environ["DATASET_PARENT"],
     empty_emb_path=os.environ["EMPTY_EMB"],
@@ -87,6 +89,7 @@ export MASTER_ADDR
 echo "MASTER_ADDR=${MASTER_ADDR}"
 echo "MASTER_PORT=${MASTER_PORT}"
 echo "SAVE_ROOT=${SAVE_ROOT}"
+echo "CONFIG_NAME=${CONFIG_NAME}"
 echo "NUM_STEPS=${NUM_STEPS}"
 echo "SAVE_INTERVAL=${SAVE_INTERVAL}"
 

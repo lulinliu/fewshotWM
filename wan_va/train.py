@@ -251,6 +251,8 @@ class Trainer:
             'chunk_size': torch.randint(1, 5, (1,)).item(),
             'window_size': torch.randint(4, 65, (1,)).item(),
         }
+        if "arm_dict" in batch_dict:
+            input_dict["arm_dict"] = batch_dict["arm_dict"]
         return input_dict
 
     def convert_input_format(self, input_dict):

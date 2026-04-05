@@ -21,6 +21,7 @@ va_droid_cfg.obs_cam_keys = [
     'observation.images.cam_wrist',
 ]
 va_droid_cfg.object_video_key = 'observation.images.object_rgb_high'
+va_droid_cfg.arm_video_key = None
 va_droid_cfg.object_dropout_prob = 0.1
 va_droid_cfg.object_occlusion_aug_prob = 0.1
 va_droid_cfg.object_confidence_jitter_prob = 0.1

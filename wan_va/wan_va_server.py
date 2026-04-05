@@ -386,6 +386,7 @@ class VA_Server:
                               object_model_input=None,
                               object_visibility=None,
                               object_confidence=None,
+                              arm_model_input=None,
                               latent_t=0,
                               action_t=0,
                               latent_cond=None,
@@ -450,6 +451,27 @@ class VA_Server:
                 torch.arange(frame_st_id, frame_st_id + object_model_input.shape[2], device=self.device),
             }
 
+        if arm_model_input is not None:
+            input_dict['arm_res_lst'] = {
+                'latents':
+                arm_model_input,
+                'noisy_latents':
+                arm_model_input,
+                'timesteps':
+                torch.zeros([arm_model_input.shape[2]],
+                            dtype=torch.float32,
+                            device=self.device),
+                'grid_id':
+                get_mesh_id(arm_model_input.shape[-3] // patch_size[0],
+                            arm_model_input.shape[-2] // patch_size[1],
+                            arm_model_input.shape[-1] // patch_size[2], 0,
+                            1, frame_st_id).to(self.device),
+                'text_emb':
+                self.prompt_embeds.to(self.dtype).clone(),
+                'frame_ids':
+                torch.arange(frame_st_id, frame_st_id + arm_model_input.shape[2], device=self.device),
+            }
+
         if action_model_input is not None:
             input_dict['action_res_lst'] = {
                 'noisy_latents':
@@ -509,6 +531,22 @@ class VA_Server:
             device=self.device,
         )
         return mu_norm, visibility, confidence
+
+    def _encode_arm_obs(self, obs):
+        arm_rgb = obs.get('arm_rgb_high', None)
+        if arm_rgb is None:
+            return None
+        if isinstance(arm_rgb, list):
+            frames = [np.asarray(frame) for frame in arm_rgb]
+        else:
+            frames = [np.asarray(frame) for frame in arm_rgb]
+        video = torch.from_numpy(np.stack(frames)).float().permute(3, 0, 1, 2)
+        video = F.interpolate(video,
+                              size=(self.height, self.width),
+                              mode='bilinear',
+                              align_corners=False).unsqueeze(0)
+        video = video / 255.0 * 2.0 - 1.0
+        return self._encode_video_with_vae(video)
 
     def _encode_obs(self, obs):
         images = obs['obs']
@@ -590,6 +628,7 @@ class VA_Server:
                                       patch_size[0] * patch_size[1] *
                                       patch_size[2])
         object_token_per_chunk = self.job_config.frame_chunk_size * 80
+        arm_token_per_chunk = self.job_config.frame_chunk_size * 80
         action_token_per_chunk = self.job_config.frame_chunk_size * self.action_per_frame
         self.transformer.create_empty_cache(self.cache_name,
                                             self.job_config.attn_window,
@@ -599,6 +638,7 @@ class VA_Server:
                                             device=self.device,
                                             batch_size = 2 if self.use_cfg else 1,
                                             object_token_per_chunk=object_token_per_chunk,
+                                            arm_token_per_chunk=arm_token_per_chunk,
                                             )
 
         self.action_mask = torch.zeros([self.job_config.action_dim]).bool()
@@ -763,6 +803,7 @@ class VA_Server:
         save_async(obs['obs'], os.path.join(self.exp_save_root, f'obs_data_{self.frame_st_id}.pt'))
         latent_model_input = self._encode_obs(obs)
         object_model_input, object_visibility, object_confidence = self._encode_object_obs(obs)
+        arm_model_input = self._encode_arm_obs(obs)
         if self.frame_st_id == 0:
             latent_model_input = torch.cat(
                 [self.init_latent, latent_model_input],
@@ -770,6 +811,8 @@ class VA_Server:
 
         action_model_input = self.preprocess_action(obs['state'])
         ref_tensor = latent_model_input if latent_model_input is not None else object_model_input
+        if ref_tensor is None:
+            ref_tensor = arm_model_input
         action_model_input = action_model_input.to(ref_tensor)
         logger.info(
             f"get KV cache obs: {latent_model_input.shape} {action_model_input.shape}"
@@ -779,6 +822,7 @@ class VA_Server:
                                                 object_model_input=object_model_input,
                                                 object_visibility=object_visibility,
                                                 object_confidence=object_confidence,
+                                                arm_model_input=arm_model_input,
                                                 frame_st_id=self.frame_st_id)
 
         with (
@@ -793,6 +837,11 @@ class VA_Server:
                                  update_cache=2,
                                  cache_name=self.cache_name,
                                  object_mode=True)
+            if 'arm_res_lst' in input_dict:
+                self.transformer(self._repeat_input_for_cfg(input_dict['arm_res_lst']),
+                                 update_cache=2,
+                                 cache_name=self.cache_name,
+                                 arm_mode=True)
 
             self.transformer(self._repeat_input_for_cfg(input_dict['action_res_lst']),
                              update_cache=2,

@@ -73,6 +73,12 @@ def load_transformer(
             torch_dtype=torch_dtype,
             torch_device=torch_device,
         )
+    if hasattr(model, "arm_patch_embedding_mlp"):
+        model.arm_patch_embedding_mlp = _materialize_meta_module(
+            model.arm_patch_embedding_mlp,
+            torch_dtype=torch_dtype,
+            torch_device=torch_device,
+        )
     if hasattr(model, "action_embedder"):
         model.action_embedder = _materialize_meta_module(
             model.action_embedder,
