@@ -24,7 +24,12 @@ if str(REPO_ROOT) not in sys.path:
 
 try:
     from propose.distributed_work import slice_work_items
-    from propose.droid_tacc_dataset import list_droid_tacc_episodes
+    from propose.droid_tacc_dataset import (
+        filter_episodes_by_exclusion_files,
+        list_droid_tacc_episodes,
+        load_episode_ids_from_files,
+        normalize_episode_id,
+    )
     from propose.qwen_output_parsing import (
         build_nonthinking_chat_template,
         extract_compare_choice_payload,
@@ -32,7 +37,12 @@ try:
     )
 except ImportError:
     from propose.distributed_work import slice_work_items
-    from propose.droid_tacc_dataset import list_droid_tacc_episodes
+    from propose.droid_tacc_dataset import (
+        filter_episodes_by_exclusion_files,
+        list_droid_tacc_episodes,
+        load_episode_ids_from_files,
+        normalize_episode_id,
+    )
     from propose.qwen_output_parsing import (
         build_nonthinking_chat_template,
         extract_compare_choice_payload,
@@ -156,6 +166,13 @@ def parse_args():
         "--trust-remote-code",
         action="store_true",
         help="Enable trust_remote_code for processor/model loading if needed.",
+    )
+    parser.add_argument(
+        "--exclude-episodes-file",
+        dest="exclude_episodes_files",
+        action="append",
+        default=None,
+        help="Text file listing episode ids or inclusive ranges like 5000-5999 to exclude before sampling.",
     )
     return parser.parse_args()
 
@@ -441,10 +458,16 @@ def write_json(path: Path, payload):
 
 
 def build_episode_records(args):
+    exclusion_files = [Path(path) for path in (args.exclude_episodes_files or [])]
     droid_tacc_root = Path(args.droid_tacc_root) if args.droid_tacc_root else None
     if droid_tacc_root is not None and droid_tacc_root.exists():
         episodes = list_droid_tacc_episodes(droid_tacc_root)
+        episodes = filter_episodes_by_exclusion_files(episodes, exclusion_files)
         selected = select_items(episodes, args.num_episodes, args.sample_mode, args.seed)
+        summary = {"droid_tacc_root": str(droid_tacc_root)}
+        if exclusion_files:
+            summary["exclude_episodes_files"] = [str(path) for path in exclusion_files]
+            summary["num_excluded_episodes"] = len(load_episode_ids_from_files(exclusion_files))
         return [
             {
                 "episode": episode.episode_id,
@@ -453,12 +476,23 @@ def build_episode_records(args):
                 "exterior2_path": episode.exterior2_path,
             }
             for episode in selected
-        ], {"droid_tacc_root": str(droid_tacc_root)}
+        ], summary
 
     dir1 = Path(args.exterior1_dir)
     dir2 = Path(args.exterior2_dir)
     common_names = collect_episode_names(dir1, dir2)
+    if exclusion_files:
+        excluded_episode_ids = load_episode_ids_from_files(exclusion_files)
+        common_names = [
+            name
+            for name in common_names
+            if normalize_episode_id(name) not in excluded_episode_ids
+        ]
     selected_names = select_items(common_names, args.num_episodes, args.sample_mode, args.seed)
+    summary = {"exterior1_dir": str(dir1), "exterior2_dir": str(dir2)}
+    if exclusion_files:
+        summary["exclude_episodes_files"] = [str(path) for path in exclusion_files]
+        summary["num_excluded_episodes"] = len(load_episode_ids_from_files(exclusion_files))
     return [
         {
             "episode": Path(name).stem,
@@ -467,7 +501,7 @@ def build_episode_records(args):
             "exterior2_path": dir2 / name,
         }
         for name in selected_names
-    ], {"exterior1_dir": str(dir1), "exterior2_dir": str(dir2)}
+    ], summary
 
 
 def main():

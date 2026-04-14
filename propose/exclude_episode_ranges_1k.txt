@@ -1,0 +1,3 @@
+# Exclude the original 1k subset that was already processed into
+# droid_object_1k_lerobot_shards_v1.
+5000-5999

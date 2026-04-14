@@ -4,6 +4,7 @@ from dataclasses import dataclass
 import json
 import re
 from pathlib import Path
+from typing import Iterable
 
 
 @dataclass(frozen=True)
@@ -40,6 +41,42 @@ def list_droid_tacc_episodes(data_root: Path) -> list["DroidTaccEpisode"]:
 
     episodes = [load_episode_from_annotation(path, data_root) for path in annotation_paths]
     return sorted(episodes, key=lambda episode: (int(normalize_episode_id(episode.episode_id)), episode.split))
+
+
+def load_episode_ids_from_files(paths: Iterable[Path]) -> set[str]:
+    episode_ids: set[str] = set()
+    for path in paths:
+        for raw_line in Path(path).read_text(encoding="utf-8").splitlines():
+            line = raw_line.split("#", 1)[0].strip()
+            if not line:
+                continue
+            for token in re.split(r"[\s,]+", line):
+                if not token:
+                    continue
+                if "-" in token:
+                    start_str, end_str = token.split("-", 1)
+                    start_id = int(normalize_episode_id(start_str))
+                    end_id = int(normalize_episode_id(end_str))
+                    if end_id < start_id:
+                        raise ValueError(f"Invalid decreasing episode range: {token}")
+                    episode_ids.update(str(episode_id) for episode_id in range(start_id, end_id + 1))
+                    continue
+                episode_ids.add(normalize_episode_id(token))
+    return episode_ids
+
+
+def filter_episodes_by_exclusion_files(
+    episodes: list["DroidTaccEpisode"],
+    exclusion_files: Iterable[Path],
+) -> list["DroidTaccEpisode"]:
+    excluded_episode_ids = load_episode_ids_from_files(exclusion_files)
+    if not excluded_episode_ids:
+        return list(episodes)
+    return [
+        episode
+        for episode in episodes
+        if normalize_episode_id(episode.episode_id) not in excluded_episode_ids
+    ]
 
 
 def load_episode_from_annotation(annotation_path: Path, data_root: Path) -> DroidTaccEpisode:
