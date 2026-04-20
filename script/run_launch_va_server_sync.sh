@@ -24,6 +24,7 @@ log_rank=${LOG_RANK}
 torchft_lighthouse=${TORCHFT_LIGHTHOUSE}
 config_name=${CONFIG_NAME}
 pretrained_root=${PRETRAINED_ROOT}
+port=${PORT}
 
 if [ -n "${pretrained_root}" ]; then
     overrides="--pretrained-root ${pretrained_root} ${overrides}"
@@ -37,4 +38,4 @@ python -m torch.distributed.run \
     --local-ranks-filter=${log_rank} \
     --master_port ${master_port} \
     --tee 3 \
-    -m wan_va.wan_va_server --config-name ${config_name} $overrides
+    -m wan_va.wan_va_server --config-name ${config_name} --port ${port} $overrides

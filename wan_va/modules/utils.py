@@ -1,11 +1,5 @@
 # Copyright 2024-2025 The Robbyant Team Authors. All rights reserved.
 import torch
-from diffusers import AutoencoderKLWan
-from transformers import (
-    T5TokenizerFast,
-    UMT5EncoderModel,
-)
-
 from .model import WanTransformer3DModel
 
 
@@ -14,6 +8,8 @@ def load_vae(
     torch_dtype,
     torch_device,
 ):
+    from diffusers import AutoencoderKLWan
+
     vae = AutoencoderKLWan.from_pretrained(
         vae_path,
         torch_dtype=torch_dtype,
@@ -26,6 +22,8 @@ def load_text_encoder(
     torch_dtype,
     torch_device,
 ):
+    from transformers import UMT5EncoderModel
+
     text_encoder = UMT5EncoderModel.from_pretrained(
         text_encoder_path,
         torch_dtype=torch_dtype,
@@ -34,19 +32,59 @@ def load_text_encoder(
 
 
 def load_tokenizer(tokenizer_path, ):
+    from transformers import T5TokenizerFast
+
     tokenizer = T5TokenizerFast.from_pretrained(tokenizer_path, )
     return tokenizer
+
+
+def _materialize_meta_module(module, torch_dtype, torch_device):
+    if not hasattr(module, "weight") or not getattr(module.weight, "is_meta", False):
+        return module
+    materialized = type(module)(
+        module.in_features,
+        module.out_features,
+        bias=module.bias is not None,
+        device=torch_device,
+        dtype=torch_dtype,
+    )
+    return materialized
 
 
 def load_transformer(
     transformer_path,
     torch_dtype,
     torch_device,
+    action_dim=None,
 ):
-    model = WanTransformer3DModel.from_pretrained(
-        transformer_path,
-        torch_dtype=torch_dtype,
-    )
+    load_kwargs = {
+        "torch_dtype": torch_dtype,
+    }
+    if action_dim is not None:
+        load_kwargs.update(
+            action_dim=action_dim,
+            ignore_mismatched_sizes=True,
+        )
+
+    model = WanTransformer3DModel.from_pretrained(transformer_path, **load_kwargs)
+    if hasattr(model, "object_patch_embedding_mlp"):
+        model.object_patch_embedding_mlp = _materialize_meta_module(
+            model.object_patch_embedding_mlp,
+            torch_dtype=torch_dtype,
+            torch_device=torch_device,
+        )
+    if hasattr(model, "action_embedder"):
+        model.action_embedder = _materialize_meta_module(
+            model.action_embedder,
+            torch_dtype=torch_dtype,
+            torch_device=torch_device,
+        )
+    if hasattr(model, "action_proj_out"):
+        model.action_proj_out = _materialize_meta_module(
+            model.action_proj_out,
+            torch_dtype=torch_dtype,
+            torch_device=torch_device,
+        )
     return model.to(torch_device)
 
 

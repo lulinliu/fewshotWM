@@ -22,12 +22,15 @@ def _configure_model(model, shard_fn, param_dtype, device, eval_mode=True):
 
 
 def init_distributed(world_size, local_rank, rank):
-    # if world_size > 1:
-    torch.cuda.set_device(local_rank)
+    if torch.cuda.is_available():
+        torch.cuda.set_device(local_rank)
+    if world_size <= 1:
+        return
     dist.init_process_group(backend="nccl",
                             init_method="env://",
                             rank=rank,
-                            world_size=world_size)
+                            world_size=world_size,
+                            device_id=local_rank)
 
 def dist_mean(local_tensor):
     if dist.is_initialized():
